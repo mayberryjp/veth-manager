@@ -77,13 +77,13 @@ func TestAnalyzeDropsLastSeenOutOfOrder(t *testing.T) {
 	}
 }
 
-func TestAnalyzeDropsAcceptsPreMigrationLogs(t *testing.T) {
+func TestAnalyzeDropsRejectsOtherPrograms(t *testing.T) {
 	now := time.Now()
 	input := analysisRecord(now, 40000, 40) +
-		strings.Replace(analysisRecord(now, 50000, 60), "veth-manager[", "veth-renamer[", 1)
-	rows, err := AnalyzeDrops(strings.NewReader(input), now, time.Hour, "packets")
-	if err != nil || len(rows) != 1 || rows[0].Packets != 2 || rows[0].Bytes != 100 {
-		t.Fatalf("pre-migration records not aggregated: %+v %v", rows, err)
+		strings.Replace(analysisRecord(now, 50000, 60), "veth-manager[", "other-service[", 1)
+	_, err := AnalyzeDrops(strings.NewReader(input), now, time.Hour, "packets")
+	if err == nil || !strings.Contains(err.Error(), "firewall log line 2: invalid firewall drop record") {
+		t.Fatalf("expected invalid program error, got %v", err)
 	}
 }
 
@@ -213,11 +213,16 @@ func TestAnalyzeDropsReportsErrors(t *testing.T) {
 		strings.Replace(valid, "DST=203.0.113.1", "DST=bad", 1),
 		strings.Replace(valid, "LEN=40", "LEN=4294967296", 1),
 		strings.Replace(valid, "TIME=", "TIME=invalid", 1),
+		strings.TrimSuffix(valid, "\n") + " TCP_FLAGS=0x100\n",
+		strings.TrimSuffix(valid, "\n") + " TCP_FLAGS=0xzz\n",
+		strings.TrimSuffix(valid, "\n") + " TCP_FLAGS=ACK+INVALID\n",
+		strings.TrimSuffix(valid, "\n") + " TCP_FLAGS=SYN+\n",
 		valid[:len(valid)/2],
 	} {
 		if _, err := AnalyzeDrops(strings.NewReader(input), now, time.Hour, "packets"); err == nil || !strings.Contains(err.Error(), "line 1") {
 			t.Fatalf("invalid input accepted: %q %v", input, err)
 		}
+
 	}
 	if _, err := AnalyzeDrops(failedAnalysisReader{}, now, time.Hour, "packets"); err == nil || !strings.Contains(err.Error(), "read failed") {
 		t.Fatalf("read failure hidden: %v", err)
@@ -235,6 +240,18 @@ func TestAnalyzeDropsReportsErrors(t *testing.T) {
 	}
 	if err := WriteDropSummary(failedAnalysisWriter{}, rows, now); err == nil {
 		t.Fatal("output failure hidden")
+	}
+}
+
+func TestAnalyzeDropsAggregatesMixedTCPFlagFormats(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	record := analysisRecord(now, 40000, 40)
+	input := record +
+		strings.TrimSuffix(record, "\n") + " TCP_FLAGS=0x10\n" +
+		strings.TrimSuffix(record, "\n") + " TCP_FLAGS=PSH+ACK\n"
+	rows, err := AnalyzeDrops(strings.NewReader(input), now, time.Hour, "packets")
+	if err != nil || len(rows) != 1 || rows[0].Packets != 3 || rows[0].Bytes != 120 {
+		t.Fatalf("mixed log formats not aggregated: %+v %v", rows, err)
 	}
 }
 

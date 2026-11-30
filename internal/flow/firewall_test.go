@@ -199,6 +199,50 @@ func TestPollingAddressRefreshRevokesChangedRulesWithoutResettingUnchangedRules(
 	}
 }
 
+func TestDropLogTCPFlags(t *testing.T) {
+	when := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	for _, audit := range []bool{false, true} {
+		for _, tc := range []struct {
+			flags uint8
+			text  string
+		}{
+			{0x00, "NONE"},
+			{0x02, "SYN"},
+			{0x12, "SYN+ACK"},
+			{0x10, "ACK"},
+			{0x18, "PSH+ACK"},
+			{0x11, "FIN+ACK"},
+			{0x04, "RST"},
+			{0xff, "FIN+SYN+RST+PSH+ACK+URG+ECE+CWR"},
+		} {
+			t.Run(fmt.Sprintf("audit=%t/flags=%s", audit, tc.text), func(t *testing.T) {
+				drop := Drop{Key: Key{Family: 4, Protocol: 6, SourcePort: 2375, DestinationPort: 33546},
+					Direction: 2, Octets: 64, TCPFlags: tc.flags}
+				p := &firewall.Policy{Config: firewall.Config{AuditMode: audit}}
+				var out bytes.Buffer
+				if err := writeDrop(&out, "host", Interface{Name: "veth_app"}, p, drop, when); err != nil {
+					t.Fatal(err)
+				}
+				if !strings.HasSuffix(out.String(), " TCP_FLAGS="+tc.text+"\n") {
+					t.Fatalf("missing TCP flags: %q", out.String())
+				}
+				rows, err := firewall.AnalyzeDrops(strings.NewReader(out.String()), when, time.Hour, "packets")
+				if err != nil || len(rows) != 1 || rows[0].Bytes != 64 {
+					t.Fatalf("TCP flag log analysis round trip: %+v %v", rows, err)
+				}
+				drop.Protocol = 17
+				out.Reset()
+				if err := writeDrop(&out, "host", Interface{}, p, drop, when); err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(out.String(), "TCP_FLAGS=") {
+					t.Fatalf("non-TCP record has TCP flags: %q", out.String())
+				}
+			})
+		}
+	}
+}
+
 func TestDropLogSyslogFormatAndEscaping(t *testing.T) {
 	var out bytes.Buffer
 	d := Drop{Key: Key{Family: 4, Protocol: 17, SourcePort: 1234, DestinationPort: 443},
@@ -210,6 +254,7 @@ func TestDropLogSyslogFormatAndEscaping(t *testing.T) {
 	if err := writeDrop(&out, "host", Interface{Name: "veth_app"}, p, d, when); err != nil {
 		t.Fatal(err)
 	}
+
 	log := out.String()
 	if !strings.HasPrefix(log, "Nov 23 12:30:00 host veth-manager[") ||
 		!strings.Contains(log, `DROP IF="veth_app" DIR=ingress SRC=10.0.0.1 DST=10.0.0.2 PROTO=17 SPT=1234 DPT=443 LEN=28 RULE="deny\nforged" REASON=rule-deny`) ||

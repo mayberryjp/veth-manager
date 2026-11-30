@@ -15,10 +15,6 @@ for package in "${packages[@]}"; do
     for dependency in systemd logrotate; do
         [[ "$depends" =~ (^|,)[[:space:]]*$dependency([[:space:],]|$) ]]
     done
-    conflicts=$(dpkg-deb --field "$package" Conflicts)
-    for old_package in veth-renamer veth-rename; do
-        [[ "$conflicts" =~ (^|,)[[:space:]]*$old_package([[:space:],]|$) ]]
-    done
     files=$(dpkg-deb --fsys-tarfile "$package" | tar -tf -)
     grep -qx './usr/sbin/veth-manager' <<< "$files"
     grep -qx './usr/lib/systemd/system/veth-manager.service' <<< "$files"

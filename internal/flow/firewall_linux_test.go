@@ -204,6 +204,46 @@ func verdict(t *testing.T, m *kernelMeter, program string, packet []byte, want u
 	}
 }
 
+func TestKernelFirewallDropTCPFlags(t *testing.T) {
+	for _, explicit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("explicit=%t", explicit), func(t *testing.T) {
+			var rules []firewall.Rule
+			if explicit {
+				rules = []firewall.Rule{{ID: "deny", Direction: "both", Action: "deny",
+					Source: "*", Destination: "*", Protocol: "*"}}
+			}
+			m := firewallTestMeter(t, rules, false, 1, 0)
+			for _, hook := range []struct {
+				name      string
+				direction uint8
+			}{{"meter", 1}, {"meter_egress", 2}} {
+				for _, flags := range []uint8{0x00, 0x02, 0x12, 0x10, 0x18, 0x11, 0x04, 0xff} {
+					packet := transportPacket(false, 6)
+					packet[47] = flags
+					verdict(t, m, hook.name, packet, 2)
+					drops, err := m.ReadDrops()
+					if err != nil || len(drops) != 1 {
+						t.Fatalf("read TCP drop: %+v %v", drops, err)
+					}
+					drop := drops[0]
+					if drop.TCPFlags != flags || drop.Protocol != 6 || drop.Direction != hook.direction {
+						t.Fatalf("lost TCP drop metadata: %+v, want flags=%02x direction=%d", drop, flags, hook.direction)
+					}
+					if (explicit && (drop.Reason != 1 || drop.Rule != 1)) ||
+						(!explicit && (drop.Reason != 0 || drop.Rule != 0)) {
+						t.Fatalf("changed drop reason or rule: %+v", drop)
+					}
+				}
+				verdict(t, m, hook.name, ipv4Packet(false, 1234), 2)
+				drops, err := m.ReadDrops()
+				if err != nil || len(drops) != 1 || drops[0].TCPFlags != 0 {
+					t.Fatalf("TCP flags leaked into UDP drop: %+v %v", drops, err)
+				}
+			}
+		})
+	}
+}
+
 func TestKernelFirewallEnforcementDirection(t *testing.T) {
 	rules := []firewall.Rule{{ID: "deny", Direction: "both", Action: "deny", Source: "*", Destination: "*", Protocol: "udp"}}
 	for _, tc := range []struct {

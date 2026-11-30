@@ -80,8 +80,7 @@ struct drop_event {
     __u64 time;
     __u32 rule;
     __u32 octets;
-    __u8 direction, reason;
-    __u8 padding[2];
+    __u8 direction, reason, tcp_flags, padding;
     __u32 generation;
 };
 
@@ -103,7 +102,8 @@ static __always_inline int deny_verdict(__u8 direction) {
 }
 
 static __always_inline int deny(struct flow_key *key, __u8 direction,
-                                __u32 rule, __u8 reason, __u32 octets, __u32 generation) {
+                                __u32 rule, __u8 reason, __u32 octets, __u32 generation,
+                                __u8 tcp_flags) {
     struct drop_event *event = bpf_ringbuf_reserve(&drops, sizeof(*event), 0);
     if (event) {
         event->key = *key;
@@ -113,7 +113,8 @@ static __always_inline int deny(struct flow_key *key, __u8 direction,
         event->direction = direction;
         event->generation = generation;
         event->reason = reason;
-        __builtin_memset(event->padding, 0, sizeof(event->padding));
+        event->tcp_flags = tcp_flags;
+        event->padding = 0;
         bpf_ringbuf_submit(event, 0);
     } else {
         __u32 index = 0;
@@ -320,11 +321,11 @@ static __noinline int firewall(struct flow_key *key, __u8 direction,
     // Snapshot one immutable table for the entire packet, including callback iterations.
     context.table = bpf_map_lookup_elem(&rules, &slot);
     if (!context.table)
-        return deny(key, direction, 0, 5, octets, 0);
+        return deny(key, direction, 0, 5, octets, 0, flags);
     __u32 metadata = 256;
     struct firewall_rule *version = bpf_map_lookup_elem(context.table, &metadata);
     if (!version)
-        return deny(key, direction, 0, 5, octets, 0);
+        return deny(key, direction, 0, 5, octets, 0, flags);
     __u32 generation = version->id;
     if (fragment) {
         struct fragment_value *state = bpf_map_lookup_elem(&fragments, fragment);
@@ -346,11 +347,11 @@ static __noinline int firewall(struct flow_key *key, __u8 direction,
             bpf_spin_unlock(&state->lock);
         }
         if (later)
-            return allow ? -1 : deny(key, direction, 0, 3, octets, generation);
+            return allow ? -1 : deny(key, direction, 0, 3, octets, generation, flags);
     }
     if (icmp || established(key, direction, flags, now, generation)) {
         if (authorize_fragment(key, fragment, now, generation))
-            return deny(key, direction, 0, 4, octets, generation);
+            return deny(key, direction, 0, 4, octets, generation, flags);
         return -1;
     }
     bpf_loop(256, find_rule, &context, 0);
@@ -358,15 +359,15 @@ static __noinline int firewall(struct flow_key *key, __u8 direction,
         if (!context.action) {
             if (context.flags & 32)
                 return deny_verdict(direction);
-            return deny(key, direction, context.matched, 1, octets, generation);
+            return deny(key, direction, context.matched, 1, octets, generation, flags);
         }
         if (remember(key, direction, flags, now, generation))
-            return deny(key, direction, context.matched, 4, octets, generation);
+            return deny(key, direction, context.matched, 4, octets, generation, flags);
         if (authorize_fragment(key, fragment, now, generation))
-            return deny(key, direction, context.matched, 4, octets, generation);
+            return deny(key, direction, context.matched, 4, octets, generation, flags);
         return -1;
     }
-    return deny(key, direction, 0, 0, octets, generation);
+    return deny(key, direction, 0, 0, octets, generation, flags);
 }
 
 struct expiry_context {

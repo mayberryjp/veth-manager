@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"strings"
 	"time"
 
 	"veth-manager/internal/firewall"
@@ -16,7 +17,7 @@ type Drop struct {
 	Time              uint64
 	Rule, Octets      uint32
 	Direction, Reason uint8
-	Padding           [2]byte
+	TCPFlags, Padding uint8
 	Generation        uint32
 }
 
@@ -188,10 +189,24 @@ func writeDrop(out io.Writer, host string, iface Interface, policy *firewall.Pol
 	if !policy.Config.Enforces(drop.Direction) {
 		action = "WOULD_DROP"
 	}
-	_, err := fmt.Fprintf(out, "%s %s veth-manager[%d]: %s IF=%q DIR=%s SRC=%s DST=%s PROTO=%d SPT=%d DPT=%d LEN=%d RULE=%q REASON=%s TIME=%s\n",
+	tcpFlags := ""
+	if drop.Protocol == 6 {
+		var names []string
+		for bit, name := range [...]string{"FIN", "SYN", "RST", "PSH", "ACK", "URG", "ECE", "CWR"} {
+			if drop.TCPFlags&(1<<bit) != 0 {
+				names = append(names, name)
+			}
+		}
+		flags := strings.Join(names, "+")
+		if flags == "" {
+			flags = "NONE"
+		}
+		tcpFlags = " TCP_FLAGS=" + flags
+	}
+	_, err := fmt.Fprintf(out, "%s %s veth-manager[%d]: %s IF=%q DIR=%s SRC=%s DST=%s PROTO=%d SPT=%d DPT=%d LEN=%d RULE=%q REASON=%s TIME=%s%s\n",
 		timestamp.Local().Format(time.Stamp), host, os.Getpid(), action, iface.Name, direction,
 		address(drop.Source, drop.Family), address(drop.Destination, drop.Family), drop.Protocol,
-		drop.SourcePort, drop.DestinationPort, drop.Octets, rule, reasons[drop.Reason], timestamp.Format(time.RFC3339Nano))
+		drop.SourcePort, drop.DestinationPort, drop.Octets, rule, reasons[drop.Reason], timestamp.Format(time.RFC3339Nano), tcpFlags)
 	return err
 }
 

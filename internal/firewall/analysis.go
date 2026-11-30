@@ -14,7 +14,7 @@ import (
 )
 
 // Legacy records have no year or timezone; new records carry an explicit TIME.
-var dropRecord = regexp.MustCompile(`^([A-Z][a-z]{2} [ 0-9][0-9] [0-9:]{8}) \S+ (?:veth-manager|veth-renamer)\[[0-9]+\]: (DROP|WOULD_DROP) IF=("(?:\\.|[^"\\])*") DIR=(ingress|egress) SRC=(\S+) DST=(\S+) PROTO=([0-9]+) SPT=([0-9]+) DPT=([0-9]+) LEN=([0-9]+) RULE=("(?:\\.|[^"\\])*") REASON=(\S+)(?: TIME=(\S+))?$`)
+var dropRecord = regexp.MustCompile(`^([A-Z][a-z]{2} [ 0-9][0-9] [0-9:]{8}) \S+ veth-manager\[[0-9]+\]: (DROP|WOULD_DROP) IF=("(?:\\.|[^"\\])*") DIR=(ingress|egress) SRC=(\S+) DST=(\S+) PROTO=([0-9]+) SPT=([0-9]+) DPT=([0-9]+) LEN=([0-9]+) RULE=("(?:\\.|[^"\\])*") REASON=(\S+)(?: TIME=(\S+))?(?: TCP_FLAGS=(?:0x[0-9a-fA-F]{2}|NONE|(?:FIN|SYN|RST|PSH|ACK|URG|ECE|CWR)(?:\+(?:FIN|SYN|RST|PSH|ACK|URG|ECE|CWR))*))?$`)
 
 type DropTuple struct {
 	Interface, Direction, Action string

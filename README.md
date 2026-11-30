@@ -1,6 +1,6 @@
 # veth-manager
 
-**Readable Docker network interfaces, with optional traffic monitoring and control.**
+**Name Docker network interfaces, monitor traffic, and control container connections.**
 
 veth-manager gives labeled Docker containers recognizable network interface
 names, making troubleshooting and traffic reporting easier. Instead of working
@@ -10,18 +10,17 @@ names and monitoring registrations up to date as containers are recreated.
 
 ## Features
 
-| Feature | What it helps you do |
+| Feature | What it does |
 | --- | --- |
-| Readable interface names | Identify containers by name when inspecting network traffic. Supports Docker bridge networks and container-side macvlan naming. |
-| Automatic vnStat integration | Register verified live host interfaces and maintain readable reporting aliases when vnStat 2.x is installed. |
-| Optional IPFIX monitoring | Export container flow records to your collector using eBPF, without requiring interface renaming. |
-| Optional firewall | Apply per-container traffic policies, preview would-be drops in audit mode, and optionally import Sando allow rules. |
-| Optional startup ordering | Start existing containers in a chosen sequence once per Docker service startup. This orders start requests, not application readiness. |
-| Targeted DHCP-link cleanup | Remove verified orphaned veth pairs left by supported docker-net-dhcp bridge networks after an observation period. |
+| Readable interface names | Replace cryptic interface names with names like `veth_app`, so you can see which container traffic belongs to. Supports Docker bridge and macvlan networks. |
+| vnStat integration | Add container interfaces to vnStat and keep their reporting names readable as containers are recreated. Requires vnStat 2.x. |
+| Traffic monitoring | Send connection and traffic-volume records to your IPFIX collector using eBPF. Works without renaming interfaces. |
+| Container firewall | Allow or block container connections, preview blocks without enforcing them, and import allow rules from Sando. |
+| Container startup order | Start existing containers in your chosen order when Docker starts. Orders start requests; it does not wait for applications to become ready. |
+| DHCP network cleanup | Remove leftover network interface pairs from supported docker-net-dhcp bridge networks after verifying they are no longer in use. |
 
-**You choose what to enable.** Renaming, orphan cleanup, startup ordering,
-traffic export and firewalling are opt-in. Unlabeled containers are never
-renamed. The default naming strategy, when enabled, repairs the actual primary
+Enable the features you need through configuration. Unlabeled containers are never
+renamed. The default naming strategy changes the actual primary
 interface name and **briefly interrupts the affected container's networking**.
 Choose [alternative naming or auto mode](#non-disruptive-naming-and-monitoring)
 if that interruption is unacceptable.
@@ -39,11 +38,6 @@ if that interruption is unacceptable.
 This is not for Docker Desktop, rootless Docker, remote Docker hosts,
 Kubernetes or Swarm overlay networks. See
 [supported networks](#macvlan-and-docker-net-dhcp-networks) for details.
-
-Upgrading from [mayberryjp/veth-rename](https://github.com/mayberryjp/veth-rename)?
-Follow the [migration instructions](#migrating-from-veth-rename--veth-renamer)
-instead of the fresh-install quick start. The old released package and service
-were named `veth-renamer`; do not run both services together.
 
 ## Quick start
 
@@ -66,6 +60,15 @@ for prerequisites, version pinning and download troubleshooting.
 
 This command executes a downloaded script. Download and inspect it first if
 you prefer to review the code before running it.
+
+Enable the service at boot and start it now:
+
+```bash
+sudo systemctl enable --now veth-manager.service
+```
+
+The packaged defaults leave renaming and cleanup disabled. After configuring
+renaming below, restart the service in step 5 to apply the changes.
 
 ### 2. Label a container
 
@@ -111,7 +114,7 @@ orphan_cleanup:
 
 **Primary-name repair briefly interrupts networking when it changes a name.**
 For a no-interruption naming strategy, configure
-[alternative mode](#install-as-a-host-service) before starting the service.
+[alternative mode](#install-as-a-host-service) before restarting the service.
 
 ### 4. Preview without changing anything
 
@@ -123,10 +126,10 @@ Check that the JSON output identifies the expected container and requested
 name, with no errors. The preview does not rename interfaces or update vnStat;
 it is not a substitute for testing connectivity on a disposable workload.
 
-### 5. Start and check the service
+### 5. Restart and check the service
 
 ```bash
-sudo systemctl enable --now veth-manager.service
+sudo systemctl restart veth-manager.service
 sudo systemctl is-active veth-manager.service
 sudo journalctl -u veth-manager.service --since "5 minutes ago" --no-pager -o cat
 ip link show dev veth_app
@@ -148,7 +151,7 @@ mapping to `/run/veth-manager/mappings.json`.
 - [Primary-name repair](#controlled-primary-name-repair) and [non-disruptive naming](#non-disruptive-naming-and-monitoring)
 - [Choosing a naming mode](#choosing-a-naming-mode)
 - [Supported networks](#macvlan-and-docker-net-dhcp-networks) and [container labels](#labels)
-- [Migration](#migrating-from-veth-rename--veth-renamer), [upgrades and removal](#upgrade-and-uninstall)
+- [Upgrades and removal](#upgrade-and-uninstall)
 - [Building from source](#build-and-preview) and [manual service installation](#install-as-a-host-service)
 - [Operation](#operation), [flags](#flags) and [mapping output](#mapping-output)
 - [Host validation](#validation-on-your-ubuntu-host) and [publishing releases](#publishing-releases)
@@ -751,7 +754,8 @@ ICMP's destination field is `(type << 8) | code`.
 No matching records produces only the table header. Malformed records and
 read errors fail explicitly rather than silently producing incomplete results.
 
-Only the selected file is read; rotated/archived logs are not discovered
+Only `veth-manager` log records are accepted. Only the selected file is read;
+rotated/archived logs are not discovered
 automatically. Counts cover logged `DROP`/`WOULD_DROP` events only, not allowed
 traffic, live kernel rule counters, or events lost to logging-buffer overflow.
 New records append an RFC3339 `TIME` with year/timezone. Older syslog-style
@@ -759,6 +763,13 @@ records are supported using the analyzer's local timezone and current year
 (previous year for months later than the current month); their original year,
 timezone and DST ambiguity cannot be recovered. Use timestamped records for
 reliable historical analysis.
+
+TCP drop and would-drop records also append readable flags such as
+`TCP_FLAGS=SYN`, `TCP_FLAGS=SYN+ACK`, or `TCP_FLAGS=PSH+ACK`.
+Flags describe the packet, not whether firewall connection state
+matched. `TCP_FLAGS=NONE` can mean no flags were set or the TCP header could not be parsed
+(including non-initial fragments). Non-TCP records omit this field. The analyzer
+accepts older records without flags and aggregates regardless of flags.
 
 ### Order, direction and state
 
@@ -1229,105 +1240,7 @@ their ownership:
 sudo ip link property del dev veth_original altname veth_old
 ```
 
-## Migrating from veth-rename / veth-renamer
-
-The old repository was named `veth-rename`, but its released Debian package,
-binary and service were named **`veth-renamer`**. The new package is
-**`veth-manager`**. Do not run both daemons together. Schedule a maintenance
-window: stopping/restarting clears firewall connection state and starting in
-`primary-repair` mode can briefly interrupt managed interfaces.
-
-1. Back up the old configuration and unit overrides before removing anything:
-
-   ```bash
-   backup="$HOME/veth-renamer-backup-$(date +%Y%m%d-%H%M%S)"
-   mkdir -m 0700 "$backup"
-   for path in /etc/veth-renamer /etc/systemd/system/veth-renamer.service \
-       /etc/systemd/system/veth-renamer.service.d /etc/logrotate.d/veth-renamer; do
-       if sudo test -e "$path"; then
-           sudo cp -a -- "$path" "$backup/"
-       fi
-   done
-   dpkg-query -W -f='${Package} ${Status} ${Version}\n' veth-renamer
-   ```
-
-2. Stop the old service and remove the old package (not purge; keep configuration):
-
-   ```bash
-   sudo systemctl disable --now veth-renamer.service
-   sudo apt-get remove veth-renamer
-   ```
-
-   If your host actually has a package named `veth-rename`, remove that package
-   instead. For an unpackaged/manual installation, stop and disable its old unit
-   and remove the backed-up `/etc/systemd/system/veth-renamer.service` explicitly.
-   Old binaries in `/usr/local/sbin` are not removed by apt; remove them separately
-   after verifying they are no longer used. Existing interface names are not
-   restored when the old service stops.
-
-3. Install the new package **without `--start`** until configuration is migrated:
-
-   ```bash
-   curl -fsSL https://raw.githubusercontent.com/mayberryjp/veth-manager/main/install.sh | bash
-   ```
-
-   This requires a published release in the new repository. The package conflicts
-   with both old package names to prevent simultaneous package installations.
-
-4. Copy your configuration and drop-ins to their new locations. The following
-   commands preserve existing configuration files and refuse to overwrite
-   pre-existing override directories:
-
-   ```bash
-   if sudo test -d /etc/veth-renamer; then
-       sudo install -d -m 0755 /etc/veth-manager
-       sudo cp -an /etc/veth-renamer/. /etc/veth-manager/
-   fi
-   if sudo test -d /etc/systemd/system/veth-renamer.service.d; then
-       sudo test ! -e /etc/systemd/system/veth-manager.service.d &&
-           sudo cp -a /etc/systemd/system/veth-renamer.service.d /etc/systemd/system/veth-manager.service.d
-   fi
-   ```
-
-   Edit the copied YAML and systemd `.conf` files, replacing old binary/service
-   and path references:
-
-   | Old | New |
-   | --- | --- |
-   | `/usr/sbin/veth-renamer` | `/usr/sbin/veth-manager` |
-   | `/etc/veth-renamer` | `/etc/veth-manager` |
-   | `/run/veth-renamer` | `/run/veth-manager` |
-   | `/var/log/veth-renamer` | `/var/log/veth-manager` |
-   | `veth-renamer.service` | `veth-manager.service` |
-   | `LogsDirectory=veth-renamer` | `LogsDirectory=veth-manager` |
-   | `RuntimeDirectory=veth-renamer` | `RuntimeDirectory=veth-manager` |
-
-   Relative `manual_rules: manual.yaml` and `sando_rules: sando.yaml` need no
-   changes. Preserve custom options, collectors and Sando endpoints. Update
-   `/etc/veth-manager/manager.yaml` to explicitly enable renaming if desired;
-   the packaged configuration leaves renaming and cleanup disabled.
-   `ReadWritePaths` in any Sando-write override to `/etc/veth-manager`.
-   Install the new supplied IPFIX/firewall drop-in if you did not have one before.
-   Custom drop-log paths also require updating `/etc/logrotate.d/veth-manager`.
-   Do not copy an old full unit over the new packaged unit; migrate its overrides.
-   Old logs remain in the old log directory. The new analyzer can read them with
-   `--firewall-log=/var/log/veth-renamer/firewall-drops.log`.
-
-5. Review the effective unit and start only the new service:
-
-   ```bash
-   sudo systemctl daemon-reload
-   sudo systemctl cat veth-manager.service
-   sudo systemctl enable --now veth-manager.service
-   sudo systemctl is-active veth-manager.service
-   sudo journalctl -u veth-manager.service --since "5 minutes ago" --no-pager -o cat
-   dpkg-query -W -f='${Version}\n' veth-manager
-   ```
-
-   Keep backups until the new service, monitoring and firewall are verified.
-   Update operational scripts, dashboards and journal filters to the new name.
-
-### Upgrade and uninstall
+## Upgrade and uninstall
 
 Rerun the installer to upgrade. Existing systemd overrides are preserved.
 Without `--start`, a running daemon keeps its old process until you explicitly

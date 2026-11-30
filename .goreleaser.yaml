@@ -47,9 +47,6 @@ nfpms:
     formats:
       - deb
     bindir: /usr/sbin
-    conflicts:
-      - veth-renamer
-      - veth-rename
     dependencies:
       - systemd
       - logrotate
