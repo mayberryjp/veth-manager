@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -29,7 +30,8 @@ type Config struct {
 	SandoPoll            bool   `yaml:"sando_poll"`
 	SandoPollInterval    string `yaml:"sando_poll_interval"`
 	DropLog              string `yaml:"drop_log"`
-	DropSyslog           string `yaml:"drop_syslog"`
+	DropHTTPURL          string `yaml:"drop_http_url"`
+	DropHTTPToken        string `yaml:"drop_http_token"`
 }
 
 type Rule struct {
@@ -106,6 +108,9 @@ func validateNodes(n *yaml.Node) error {
 			if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
 				return fmt.Errorf("mapping keys must be strings")
 			}
+			if key.Value == "drop_http_token" && (value.Kind != yaml.ScalarNode || value.Tag != "!!str") {
+				return fmt.Errorf("drop_http_token must be a string")
+			}
 			if (key.Value == "enabled" || key.Value == "audit_mode" || key.Value == "permit_all_icmp" || key.Value == "sando_match" || key.Value == "sando_poll" || key.Value == "log") &&
 				(value.Kind != yaml.ScalarNode || value.Tag != "!!bool") {
 				return fmt.Errorf("%s must be a boolean", key.Value)
@@ -133,11 +138,21 @@ func LoadConfig(path string) (Config, error) {
 	if c.Enabled && (c.ManualRules == "" || c.SandoRules == "" || c.DropLog == "") {
 		return c, fmt.Errorf("manual_rules, sando_rules and drop_log are required")
 	}
-	if c.DropSyslog != "" {
-		destination, err := netip.ParseAddrPort(c.DropSyslog)
-		if err != nil || destination.Port() == 0 || destination.Addr().IsUnspecified() || destination.Addr().IsMulticast() {
-			return c, fmt.Errorf("drop_syslog must be IP:port or [IPv6]:port with a unicast destination and port between 1 and 65535")
+	if c.DropHTTPURL != "" {
+		u, err := url.Parse(c.DropHTTPURL)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+			u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.HasSuffix(u.Host, ":") {
+			return c, fmt.Errorf("drop_http_url must be an HTTPS endpoint without credentials, query or fragment")
 		}
+		if u.Port() != "" {
+			port, err := strconv.Atoi(u.Port())
+			if err != nil || port < 1 || port > 65535 {
+				return c, fmt.Errorf("drop_http_url port must be between 1 and 65535")
+			}
+		}
+	}
+	if c.DropHTTPToken != "" && c.DropHTTPURL == "" {
+		return c, fmt.Errorf("drop_http_token requires drop_http_url")
 	}
 	if _, err := direction(c.SandoDirection); err != nil {
 		return c, fmt.Errorf("sando_direction: %w", err)

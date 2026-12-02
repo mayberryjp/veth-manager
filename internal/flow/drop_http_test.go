@@ -1,0 +1,453 @@
+package flow
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"veth-manager/internal/firewall"
+)
+
+func testDropHTTP(t *testing.T, handler http.HandlerFunc) *dropHTTPExporter {
+	t.Helper()
+	server := httptest.NewTLSServer(handler)
+	t.Cleanup(server.Close)
+	e, err := newDropHTTPExporter(firewall.Config{DropHTTPURL: server.URL + "/v1/firewall/drops", DropHTTPToken: "test-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.client.Transport = server.Client().Transport
+	t.Cleanup(func() {
+		e.cancel()
+		<-e.done
+		e.client.CloseIdleConnections()
+	})
+	return e
+}
+
+func waitDropHTTP(t *testing.T, e *dropHTTPExporter, predicate func(int, uint64, error) bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		e.mu.Lock()
+		pending, lost, err := len(e.pending), e.lost, e.lastErr
+		e.mu.Unlock()
+		if predicate(pending, lost, err) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("HTTP exporter did not reach expected state: pending=%d lost=%d error=%v", pending, lost, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestDropHTTPJSONAndLocalLog(t *testing.T) {
+	requests := make(chan []byte, 1)
+	e := testDropHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/firewall/drops" ||
+			r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Authorization") != "Bearer test-token" {
+			t.Errorf("unexpected request: %s %s %v", r.Method, r.URL, r.Header)
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		requests <- body
+		w.WriteHeader(http.StatusNoContent)
+	})
+	path := filepath.Join(t.TempDir(), "drops.log")
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	policy := &firewall.Policy{Config: firewall.Config{AuditMode: true}, Rules: []firewall.Rule{{ID: "deny\nforged"}}, Generation: 7}
+	when := time.Date(2026, 12, 2, 18, 0, 0, 123456789, time.FixedZone("JST", 9*60*60))
+	s := &Service{options: meterOptions{firewall: policy}, dropLog: file, dropHTTP: e, logHost: "host"}
+	s.export.bootUnixNS = when.UnixNano()
+	drop := Drop{Key: Key{Family: 4, Protocol: 6, SourcePort: 0, DestinationPort: 443},
+		Rule: 1, Generation: 7, Direction: 1, Reason: 1, TCPFlags: 0x12, Octets: 60}
+	copy(drop.Source[:], []byte{10, 0, 0, 2})
+	copy(drop.Destination[:], []byte{203, 0, 113, 10})
+	readErr := errors.New("drop ring loss")
+	m := &dropEventMeter{drops: []Drop{drop}, err: readErr}
+	if err := s.logDrops(&observed{iface: Interface{Name: "veth_app"}, meter: m}); !errors.Is(err, readErr) {
+		t.Fatalf("drop reader error hidden: %v", err)
+	}
+	waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool { return pending == 0 && lost == 0 && err == nil })
+	var body []byte
+	select {
+	case body = <-requests:
+	case <-time.After(time.Second):
+		t.Fatal("HTTP drop request missing")
+	}
+	var envelope struct {
+		SchemaVersion int         `json:"schema_version"`
+		Events        []dropEvent `json:"events"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if envelope.SchemaVersion != 1 || len(envelope.Events) != 1 {
+		t.Fatalf("invalid envelope: %s", body)
+	}
+	event := envelope.Events[0]
+	if !regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`).MatchString(event.EventID) ||
+		event.Timestamp != "2026-12-02T09:00:00.123456789Z" || event.Hostname != "host" || event.Interface != "veth_app" ||
+		event.Action != "WOULD_DROP" || event.Direction != "ingress" || event.IPVersion == nil || *event.IPVersion != 4 ||
+		event.Source.IP == nil || *event.Source.IP != "10.0.0.2" || event.Source.Port == nil || *event.Source.Port != 0 ||
+		event.Destination.IP == nil || *event.Destination.IP != "203.0.113.10" || event.Destination.Port == nil || *event.Destination.Port != 443 ||
+		event.Protocol == nil || *event.Protocol != 6 || event.TCPFlags == nil || strings.Join(*event.TCPFlags, ",") != "SYN,ACK" ||
+		event.PacketBytes != 60 || event.RuleID != "deny\nforged" || event.PolicyGeneration != 7 || event.Reason != "rule-deny" {
+		t.Fatalf("event differs from contract: %s", body)
+	}
+	golden := `{"schema_version":1,"events":[{"event_id":"EVENT_ID","timestamp":"2026-12-02T09:00:00.123456789Z",
+		"hostname":"host","interface":"veth_app","action":"WOULD_DROP","direction":"ingress","ip_version":4,
+		"source":{"ip":"10.0.0.2","port":0},"destination":{"ip":"203.0.113.10","port":443},"protocol":6,
+		"tcp_flags":["SYN","ACK"],"packet_bytes":60,"rule_id":"deny\nforged","policy_generation":7,"reason":"rule-deny"}]}`
+	var actualJSON, expectedJSON interface{}
+	if err := json.Unmarshal(body, &actualJSON); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(strings.ReplaceAll(golden, "EVENT_ID", event.EventID)), &expectedJSON); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(actualJSON, expectedJSON) {
+		t.Fatalf("JSON wire shape differs from API contract: %s", body)
+	}
+	var expected bytes.Buffer
+	if err := writeDrop(&expected, "host", Interface{Name: "veth_app"}, policy, drop, time.Unix(0, when.UnixNano())); err != nil {
+		t.Fatal(err)
+	}
+	local, err := os.ReadFile(path)
+	if err != nil || string(local) != expected.String() {
+		t.Fatalf("local drop log changed: %q, want %q (%v)", local, expected.String(), err)
+	}
+}
+
+func TestDropHTTPNullableFieldsAndRuleMapping(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		drop        Drop
+		wantPorts   bool
+		wantFlags   bool
+		wantUnknown bool
+		rule        string
+	}{
+		{"ipv6-udp", Drop{Key: Key{Family: 6, Protocol: 17}, Direction: 2}, true, false, false, "default"},
+		{"icmp", Drop{Key: Key{Family: 4, Protocol: 1, DestinationPort: 0x0800}, Direction: 2}, false, false, false, "default"},
+		{"icmp6", Drop{Key: Key{Family: 6, Protocol: 58}, Direction: 2}, false, false, false, "default"},
+		{"tcp-no-flags", Drop{Key: Key{Family: 4, Protocol: 6}, Direction: 2}, true, true, false, "default"},
+		{"sctp", Drop{Key: Key{Family: 4, Protocol: 132}, Direction: 2}, true, false, false, "default"},
+		{"malformed-tcp", Drop{Key: Key{Family: 4, Protocol: 6}, Direction: 2, Reason: 2}, false, false, false, "default"},
+		{"unknown-frame", Drop{Direction: 2, Reason: 3}, false, false, true, "default"},
+		{"old-generation", Drop{Key: Key{Family: 4}, Direction: 2, Generation: 2, Rule: 1}, false, false, false, "generation:2/rule:1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := &firewall.Policy{Generation: 3, Rules: []firewall.Rule{{ID: "new-rule"}}}
+			details, err := describeDrop(policy, tc.drop)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := encodeDropEvent("host", Interface{}, tc.drop, time.Now(), details)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var event dropEvent
+			if err := json.Unmarshal(data, &event); err != nil {
+				t.Fatal(err)
+			}
+			if (event.IPVersion == nil) != tc.wantUnknown || (event.Protocol == nil) != tc.wantUnknown ||
+				(event.Source.IP == nil) != tc.wantUnknown || (event.Destination.IP == nil) != tc.wantUnknown ||
+				(event.Source.Port != nil) != tc.wantPorts || (event.Destination.Port != nil) != tc.wantPorts ||
+				(event.TCPFlags != nil) != tc.wantFlags || event.RuleID != tc.rule || event.Direction != "egress" || event.Action != "DROP" {
+				t.Fatalf("incorrect nullable fields or mapping: %s", data)
+			}
+			if tc.wantFlags && !bytes.Contains(data, []byte(`"tcp_flags":[]`)) {
+				t.Fatalf("empty TCP flags must be [], not null: %s", data)
+			}
+			if !tc.wantFlags && bytes.Contains(data, []byte(`"tcp_flags"`)) {
+				t.Fatalf("unavailable/non-TCP flags must be omitted: %s", data)
+			}
+			if tc.drop.Family == 6 && (event.Source.IP == nil || *event.Source.IP != "::") {
+				t.Fatalf("IPv6 address encoding: %s", data)
+			}
+		})
+	}
+}
+
+func TestDropHTTPRetriesPreserveBatchAndHonorRetryAfter(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var mu sync.Mutex
+			var bodies [][]byte
+			var times []time.Time
+			e := testDropHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+				}
+				mu.Lock()
+				bodies = append(bodies, body)
+				times = append(times, time.Now())
+				attempt := len(bodies)
+				mu.Unlock()
+				if attempt == 1 {
+					w.Header().Set("Retry-After", "2")
+					w.WriteHeader(status)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			})
+			e.enqueue([][]byte{[]byte(`{"event_id":"stable-id"}`)})
+			waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool { return pending == 1 && err != nil })
+			if err := e.status(); err == nil || !strings.Contains(err.Error(), "HTTP "+strconv.Itoa(status)) {
+				t.Fatalf("temporary HTTP failure not surfaced: %v", err)
+			}
+			waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool { return pending == 0 && lost == 0 && err == nil })
+			mu.Lock()
+			defer mu.Unlock()
+			if len(bodies) != 2 || !bytes.Equal(bodies[0], bodies[1]) || times[1].Sub(times[0]) < 2*time.Second {
+				t.Fatalf("retry changed body/IDs or ignored Retry-After: bodies=%q times=%v", bodies, times)
+			}
+			if err := e.close(time.Now().Add(time.Second)); err != nil {
+				t.Fatalf("recovered HTTP exporter failed close: %v", err)
+			}
+		})
+	}
+	now := time.Now().Truncate(time.Second)
+	if got := dropRetryAfter(now.Add(10*time.Second).UTC().Format(http.TimeFormat), now); got != 10*time.Second {
+		t.Fatalf("HTTP-date Retry-After: %s", got)
+	}
+}
+
+func TestDropHTTPBatchLimitsAnd413Splitting(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		count int
+		size  int
+		split bool
+	}{
+		{"event-count", 501, 0, false},
+		{"body-bytes", 3, 400000, false},
+		{"receiver-split", 5, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			accepted, rejected := 0, 0
+			e := testDropHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+				}
+				var batch struct {
+					Version int               `json:"schema_version"`
+					Events  []json.RawMessage `json:"events"`
+				}
+				if err := json.Unmarshal(body, &batch); err != nil {
+					t.Error(err)
+				}
+				if batch.Version != 1 || len(batch.Events) == 0 || len(batch.Events) > 500 || len(body) > 1<<20 {
+					t.Errorf("invalid batch: events=%d bytes=%d version=%d", len(batch.Events), len(body), batch.Version)
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if tc.split && len(batch.Events) > 2 {
+					rejected++
+					w.WriteHeader(http.StatusRequestEntityTooLarge)
+				} else {
+					accepted += len(batch.Events)
+					w.WriteHeader(http.StatusNoContent)
+				}
+			})
+			events := make([][]byte, tc.count)
+			for i := range events {
+				events[i] = []byte(`{"padding":"` + strings.Repeat("x", tc.size) + `"}`)
+			}
+			e.enqueue(events)
+			waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool { return pending == 0 && lost == 0 && err == nil })
+			mu.Lock()
+			defer mu.Unlock()
+			if accepted != tc.count || (tc.split && rejected == 0) {
+				t.Fatalf("batch splitting lost events: accepted=%d rejected=%d", accepted, rejected)
+			}
+		})
+	}
+}
+
+func TestDropHTTPPermanentErrorsAndRedirects(t *testing.T) {
+	for _, status := range []int{200, 302, 400, 401, 403, 413} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var mu sync.Mutex
+			requests := 0
+			e := testDropHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				requests++
+				mu.Unlock()
+				w.Header().Set("Location", "/unexpected-redirect")
+				w.WriteHeader(status)
+			})
+			e.enqueue([][]byte{[]byte(`{"event_id":"rejected"}`)})
+			waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool { return pending == 0 && lost == 1 })
+			err := e.status()
+			if err == nil || !strings.Contains(err.Error(), "discarded_events=1") {
+				t.Fatalf("permanent failure hidden: %v", err)
+			}
+			mu.Lock()
+			if requests != 1 {
+				t.Errorf("permanent request was retried or redirected: %d", requests)
+			}
+			mu.Unlock()
+		})
+	}
+}
+
+func TestDropHTTPQueueOverflowAndShutdownDoNotBlockLocalLogging(t *testing.T) {
+	started := make(chan struct{})
+	e := testDropHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			t.Error(err)
+		}
+		close(started)
+		<-r.Context().Done()
+	})
+	path := filepath.Join(t.TempDir(), "drops.log")
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Service{options: meterOptions{firewall: &firewall.Policy{}}, dropLog: file, dropHTTP: e, logHost: "host"}
+	m := &dropEventMeter{drops: []Drop{{Direction: 1}, {Direction: 2}}}
+	if err := s.logDrops(&observed{meter: m}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("HTTP worker did not start")
+	}
+	events := make([][]byte, dropHTTPQueueLimit+1)
+	for i := range events {
+		events[i] = []byte(`{}`)
+	}
+	e.enqueue(events)
+	e.enqueue([][]byte{[]byte(strings.Repeat("x", dropHTTPBodyLimit))})
+	if err := e.status(); err == nil || !strings.Contains(err.Error(), "discarded_events=4") {
+		t.Fatalf("queue overflow or oversized event was hidden: %v", err)
+	}
+	pollService, _, _, _, _ := testService(t)
+	pollService.dropHTTP = e
+	if err := pollService.Poll(); err == nil || !strings.Contains(err.Error(), "discarded_events=4") {
+		t.Fatalf("HTTP errors were not surfaced through service polling: %v", err)
+	}
+	m.drops = []Drop{{Direction: 1}}
+	if err := s.logDrops(&observed{meter: m}); err != nil {
+		t.Fatalf("HTTP queue overflow blocked local logging: %v", err)
+	}
+	local, err := os.ReadFile(path)
+	if err != nil || strings.Count(string(local), ": DROP IF=") != 3 {
+		t.Fatalf("HTTP outage lost local drops: %q %v", local, err)
+	}
+	start := time.Now()
+	err = e.close(time.Now().Add(100 * time.Millisecond))
+	if err == nil || !strings.Contains(err.Error(), "pending_events=4096") {
+		t.Fatalf("shutdown discarded queued events silently: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("HTTP shutdown was not bounded: %s", elapsed)
+	}
+	s.dropHTTP = nil
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDropHTTPTokenAndDisabledExporter(t *testing.T) {
+	if e, err := newDropHTTPExporter(firewall.Config{}); e != nil || err != nil {
+		t.Fatalf("disabled exporter started: %v %v", e, err)
+	}
+	c := firewall.Config{DropHTTPURL: "https://api.example.com/drops"}
+	for _, token := range []string{"  ", "secret\ninjected", "secret token", "secret\x00token", "secret\r\ntoken"} {
+		c.DropHTTPToken = token
+		if _, err := newDropHTTPExporter(c); err == nil || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("invalid token accepted or exposed: %v", err)
+		}
+	}
+	for _, token := range []string{"", "valid-token=="} {
+		c.DropHTTPToken = token
+		e, err := newDropHTTPExporter(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e.token != token {
+			t.Error("configured token was not preserved")
+		}
+		if err := e.close(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestDropHTTPQueueByteLimit(t *testing.T) {
+	e := &dropHTTPExporter{wake: make(chan struct{}, 1)}
+	events := make([][]byte, 30)
+	for i := range events {
+		events[i] = []byte(`{"padding":"` + strings.Repeat("x", 200000) + `"}`)
+	}
+	e.enqueue(events)
+	if len(e.pending) != 20 || e.bytes > 4<<20 || e.lost != 10 {
+		t.Fatalf("queue byte limit not enforced: pending=%d bytes=%d lost=%d", len(e.pending), e.bytes, e.lost)
+	}
+	if err := e.status(); err == nil || !strings.Contains(err.Error(), "queue full") {
+		t.Fatalf("queue byte overflow was hidden: %v", err)
+	}
+}
+
+type dropHTTPNetworkFailure struct {
+	mu       sync.Mutex
+	attempts int
+}
+
+func (c *dropHTTPNetworkFailure) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.mu.Lock()
+	c.attempts++
+	attempt := c.attempts
+	c.mu.Unlock()
+	if attempt == 1 {
+		return nil, context.DeadlineExceeded
+	}
+	return &http.Response{StatusCode: http.StatusNoContent, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+}
+
+func TestDropHTTPNetworkFailuresAreRetried(t *testing.T) {
+	e := testDropHTTP(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	transport := &dropHTTPNetworkFailure{}
+	e.client.Transport = transport
+	e.enqueue([][]byte{[]byte(`{"event_id":"keep-on-failure"}`)})
+	waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool {
+		return pending == 1 && lost == 0 && errors.Is(err, context.DeadlineExceeded)
+	})
+	if err := e.status(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("network error hidden: %v", err)
+	}
+	waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool { return pending == 0 && lost == 0 && err == nil })
+	transport.mu.Lock()
+	defer transport.mu.Unlock()
+	if transport.attempts != 2 {
+		t.Fatalf("network error was not retried: attempts=%d", transport.attempts)
+	}
+}

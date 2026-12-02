@@ -274,7 +274,7 @@ func run(log *slog.Logger) (runErr error) {
 				"enforcement_direction", firewallSettings.EnforcementDirection,
 				"sando_assignment", firewallSettings.SandoAssignment,
 				"permit_all_icmp", firewallSettings.PermitAllICMP, "drop_log", firewallSettings.DropLog,
-				"drop_syslog", firewallSettings.DropSyslog)
+				"drop_http_url", firewallSettings.DropHTTPURL)
 		}
 		ticker := time.NewTicker(monitoring.PollInterval())
 		defer ticker.Stop()
@@ -436,7 +436,7 @@ func run(log *slog.Logger) (runErr error) {
 		case <-flowTicks:
 			err := monitoring.Poll()
 			if err != nil && (previousFlowError == nil || err.Error() != previousFlowError.Error()) {
-				log.Error("IPFIX monitoring failed; daemon will retry", "error", err)
+				log.Error("IPFIX/firewall monitoring reported an error", "error", err)
 			}
 			previousFlowError = err
 			continue

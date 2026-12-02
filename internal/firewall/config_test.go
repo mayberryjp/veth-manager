@@ -90,29 +90,53 @@ func TestFirewallDefaultsAndDisabledConfig(t *testing.T) {
 	}
 }
 
-func TestDropSyslogDestination(t *testing.T) {
+func TestDropHTTPDestination(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "firewall.yaml")
 	base := "enabled: true\nmanual_rules: manual.yaml\nsando_rules: sando.yaml\ndrop_log: drops.log\n"
-	for _, destination := range []string{"", "192.0.2.20:514", "192.0.2.20:65535", "[2001:db8::20]:1514"} {
-		if err := os.WriteFile(path, []byte(base+fmt.Sprintf("drop_syslog: %q\n", destination)), 0600); err != nil {
+	for _, destination := range []string{"", "https://api.example.com/v1/firewall/drops", "https://192.0.2.20:8443/drops", "https://[2001:db8::20]:443/v1/firewall/drops"} {
+		if err := os.WriteFile(path, []byte(base+fmt.Sprintf("drop_http_url: %q\n", destination)), 0600); err != nil {
 			t.Fatal(err)
 		}
 		c, err := LoadConfig(path)
-		if err != nil || c.DropSyslog != destination {
+		if err != nil || c.DropHTTPURL != destination {
 			t.Fatalf("destination %q: %+v %v", destination, c, err)
 		}
 	}
 	for _, destination := range []string{
-		"192.0.2.20", "192.0.2.20:0", "192.0.2.20:65536", "192.0.2.20:syslog",
-		"192.0.2.20:-1", ":514", "syslog.example:514", "udp://192.0.2.20:514",
-		"2001:db8::20:514", "[2001:db8::20]:0", "0.0.0.0:514", "[::]:514", "224.0.0.1:514",
+		"api.example.com/drops", "http://api.example.com/drops", "https:///drops",
+		"https://api.example.com:0/drops", "https://api.example.com:65536/drops",
+		"https://api.example.com:/drops", "https://api.example.com:syslog/drops",
+		"https://user:password@api.example.com/drops", "https://api.example.com/drops?token=x",
+		"https://api.example.com/drops?", "https://api.example.com/drops#fragment",
 	} {
-		if err := os.WriteFile(path, []byte(base+fmt.Sprintf("drop_syslog: %q\n", destination)), 0600); err != nil {
+		if err := os.WriteFile(path, []byte(base+fmt.Sprintf("drop_http_url: %q\n", destination)), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "drop_syslog") {
+		if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "drop_http_url") {
 			t.Fatalf("accepted destination %q: %v", destination, err)
 		}
+	}
+	for _, content := range []string{
+		"drop_http_token: token\n",
+		"drop_http_url: https://api.example.com/drops\ndrop_http_token_file: token\n",
+		"drop_http_url: https://api.example.com/drops\ndrop_http_token: true\n",
+		"drop_http_url: https://api.example.com/drops\ndrop_http_token: 123\n",
+		"drop_http_url: https://api.example.com/drops\ndrop_http_token: null\n",
+		"drop_syslog: '192.0.2.20:514'\n",
+	} {
+		if err := os.WriteFile(path, []byte(base+content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadConfig(path); err == nil {
+			t.Fatalf("accepted invalid HTTP configuration %q", content)
+		}
+	}
+	if err := os.WriteFile(path, []byte(base+"drop_http_url: https://api.example.com/drops\ndrop_http_token: 'test-token=='\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := LoadConfig(path)
+	if err != nil || c.DropHTTPToken != "test-token==" {
+		t.Fatalf("inline token was not preserved: %v", err)
 	}
 }
 

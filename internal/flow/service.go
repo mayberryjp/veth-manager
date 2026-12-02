@@ -48,7 +48,7 @@ type Service struct {
 	nextRetry   time.Time
 	exportError error
 	dropLog     *os.File
-	dropSyslog  net.Conn
+	dropHTTP    *dropHTTPExporter
 	logHost     string
 }
 
@@ -365,6 +365,9 @@ func (s *Service) Poll() error {
 		errs = append(errs, s.ingest(s.interfaces[index], deadline))
 	}
 	errs = append(errs, s.exportPending(deadline, false), s.cleanup())
+	if s.dropHTTP != nil {
+		errs = append(errs, s.dropHTTP.status())
+	}
 	return errors.Join(errs...)
 }
 
@@ -401,9 +404,9 @@ func (s *Service) Close() error {
 		errs = append(errs, s.dropLog.Sync(), s.dropLog.Close())
 		s.dropLog = nil
 	}
-	if s.dropSyslog != nil {
-		errs = append(errs, s.dropSyslog.Close())
-		s.dropSyslog = nil
+	if s.dropHTTP != nil {
+		errs = append(errs, s.dropHTTP.close(deadline))
+		s.dropHTTP = nil
 	}
 	return errors.Join(errs...)
 }

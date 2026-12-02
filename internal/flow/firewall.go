@@ -1,11 +1,9 @@
 package flow
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/netip"
 	"os"
 	"strings"
@@ -61,18 +59,15 @@ func (s *Service) EnableFirewall(p *firewall.Policy) error {
 	if err != nil {
 		return errors.Join(err, f.Close())
 	}
-	var remote net.Conn
-	if p.Config.DropSyslog != "" {
-		remote, err = net.DialTimeout("udp", p.Config.DropSyslog, time.Second)
-		if err != nil {
-			return errors.Join(fmt.Errorf("connect firewall drop syslog: %w", err), f.Close())
-		}
+	remote, err := newDropHTTPExporter(p.Config)
+	if err != nil {
+		return errors.Join(err, f.Close())
 	}
 	initial := *p
 	initial.Generation = 1
 	s.options.firewall = &initial
 	s.dropLog = f
-	s.dropSyslog = remote
+	s.dropHTTP = remote
 	s.logHost = host
 	return nil
 }
@@ -174,49 +169,67 @@ func address(a [16]byte, family uint8) string {
 	}
 }
 
-func writeDrop(out io.Writer, host string, iface Interface, policy *firewall.Policy, drop Drop, timestamp time.Time) error {
-	rule := "default"
+type dropDetails struct {
+	rule, direction, action, reason string
+	flags                           []string
+}
+
+func describeDrop(policy *firewall.Policy, drop Drop) (dropDetails, error) {
+	details := dropDetails{rule: "default", direction: "ingress", action: "DROP"}
 	if drop.Rule != 0 {
 		if drop.Generation != policy.Generation {
 			// A packet already in flight can emit after its table was replaced.
-			rule = fmt.Sprintf("generation:%d/rule:%d", drop.Generation, drop.Rule)
+			details.rule = fmt.Sprintf("generation:%d/rule:%d", drop.Generation, drop.Rule)
 		} else {
 			if int(drop.Rule) > len(policy.Rules) {
-				return fmt.Errorf("invalid firewall drop rule index %d", drop.Rule)
+				return details, fmt.Errorf("invalid firewall drop rule index %d", drop.Rule)
 			}
-			rule = policy.Rules[drop.Rule-1].ID
+			details.rule = policy.Rules[drop.Rule-1].ID
 		}
 	}
-	direction := "ingress"
 	if drop.Direction == 2 {
-		direction = "egress"
+		details.direction = "egress"
 	}
 	reasons := [...]string{"default-deny", "rule-deny", "malformed", "unsupported-or-fragment", "state-table-full", "policy-unavailable"}
 	if drop.Reason >= uint8(len(reasons)) || (drop.Direction != 1 && drop.Direction != 2) {
-		return fmt.Errorf("invalid firewall drop direction or reason")
+		return details, fmt.Errorf("invalid firewall drop direction or reason")
 	}
-	action := "DROP"
+	details.reason = reasons[drop.Reason]
 	if !policy.Config.Enforces(drop.Direction) {
-		action = "WOULD_DROP"
+		details.action = "WOULD_DROP"
 	}
-	tcpFlags := ""
 	if drop.Protocol == 6 {
-		var names []string
+		details.flags = make([]string, 0, 8)
 		for bit, name := range [...]string{"FIN", "SYN", "RST", "PSH", "ACK", "URG", "ECE", "CWR"} {
 			if drop.TCPFlags&(1<<bit) != 0 {
-				names = append(names, name)
+				details.flags = append(details.flags, name)
 			}
 		}
-		flags := strings.Join(names, "+")
+	}
+	return details, nil
+}
+
+func writeDrop(out io.Writer, host string, iface Interface, policy *firewall.Policy, drop Drop, timestamp time.Time) error {
+	details, err := describeDrop(policy, drop)
+	if err != nil {
+		return err
+	}
+	return writeDropLine(out, host, iface, drop, timestamp, details)
+}
+
+func writeDropLine(out io.Writer, host string, iface Interface, drop Drop, timestamp time.Time, details dropDetails) error {
+	tcpFlags := ""
+	if drop.Protocol == 6 {
+		flags := strings.Join(details.flags, "+")
 		if flags == "" {
 			flags = "NONE"
 		}
 		tcpFlags = " TCP_FLAGS=" + flags
 	}
 	_, err := fmt.Fprintf(out, "%s %s veth-manager[%d]: %s IF=%q DIR=%s SRC=%s DST=%s PROTO=%d SPT=%d DPT=%d LEN=%d RULE=%q REASON=%s TIME=%s%s\n",
-		timestamp.Local().Format(time.Stamp), host, os.Getpid(), action, iface.Name, direction,
+		timestamp.Local().Format(time.Stamp), host, os.Getpid(), details.action, iface.Name, details.direction,
 		address(drop.Source, drop.Family), address(drop.Destination, drop.Family), drop.Protocol,
-		drop.SourcePort, drop.DestinationPort, drop.Octets, rule, reasons[drop.Reason], timestamp.Format(time.RFC3339Nano), tcpFlags)
+		drop.SourcePort, drop.DestinationPort, drop.Octets, details.rule, details.reason, timestamp.Format(time.RFC3339Nano), tcpFlags)
 	return err
 }
 
@@ -229,9 +242,7 @@ func (s *Service) logDrops(o *observed) error {
 		return fmt.Errorf("meter %s has no firewall drop reader", o.iface.Name)
 	}
 	drops, readErr := m.ReadDrops()
-	var forwardErr error
-	failedForwards := 0
-	forwardDeadline := time.Now().Add(100 * time.Millisecond)
+	var events [][]byte
 	for i, drop := range drops {
 		policy := o.firewall
 		if policy == nil {
@@ -241,31 +252,25 @@ func (s *Service) logDrops(o *observed) error {
 			policy = o.previousFirewall
 		}
 		timestamp := time.Unix(0, s.export.bootUnixNS+int64(drop.Time))
-		var line bytes.Buffer
-		err := writeDrop(&line, s.logHost, o.iface, policy, drop, timestamp)
+		details, err := describeDrop(policy, drop)
 		if err == nil {
-			_, err = s.dropLog.Write(line.Bytes())
+			err = writeDropLine(s.dropLog, s.logHost, o.iface, drop, timestamp, details)
 		}
 		if err != nil {
 			readErr = errors.Join(readErr, fmt.Errorf("write firewall drop log: %w; unlogged_drops=%d", err, len(drops)-i))
 			break
 		}
-		if s.dropSyslog != nil {
-			err := s.dropSyslog.SetWriteDeadline(forwardDeadline)
-			if err == nil {
-				// RFC 3164 priority: local0.warning, one record per UDP datagram.
-				_, err = s.dropSyslog.Write(append([]byte("<132>"), line.Bytes()...))
-			}
+		if s.dropHTTP != nil {
+			event, err := encodeDropEvent(s.logHost, o.iface, drop, timestamp, details)
 			if err != nil {
-				failedForwards++
-				if forwardErr == nil {
-					forwardErr = err
-				}
+				s.dropHTTP.recordLoss(1, fmt.Errorf("encode HTTP firewall drop: %w", err))
+			} else {
+				events = append(events, event)
 			}
 		}
 	}
-	if forwardErr != nil {
-		forwardErr = fmt.Errorf("forward firewall drop syslog: %w; unforwarded_drops=%d", forwardErr, failedForwards)
+	if len(events) > 0 {
+		s.dropHTTP.enqueue(events)
 	}
-	return errors.Join(readErr, forwardErr)
+	return readErr
 }

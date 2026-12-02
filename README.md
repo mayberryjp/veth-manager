@@ -647,7 +647,8 @@ sando_assignment: endpoint
 sando_poll: false
 sando_poll_interval: 60s
 drop_log: /var/log/veth-manager/firewall-drops.log
-drop_syslog: "" # Optional UDP syslog destination, e.g. "192.0.2.20:514".
+drop_http_url: "" # Example: "https://api.example.com/v1/firewall/drops".
+drop_http_token: "" # Optional bearer token; protect this YAML with mode 0600.
 ```
 
 Rule/log paths are relative to this configuration file unless absolute.
@@ -1016,19 +1017,96 @@ are explicit daemon errors, never permission to pass traffic. The daemon
 opens the log in append mode (new files 0600). Parent directories
 must exist; the supplied systemd drop-in creates the default log directory.
 
-Set `drop_syslog` to a unicast `IP:port` (for example `192.0.2.20:514`)
-or `[IPv6]:port` (for example `[2001:db8::20]:514`) to also forward each
-logged `DROP`/`WOULD_DROP` event to a remote syslog server over UDP.
-The default empty string disables forwarding; the local `drop_log` remains
-required and unchanged for rotation and `--propose-rules`. Restart the daemon
-after changing the destination. Each datagram contains the same syslog-style
-line prefixed with `<132>` (`local0.warning`). Sends share a 100 ms deadline per
-drop batch;
-send failures are reported as daemon errors without stopping local logging
-or changing enforcement. Failed sends are not queued or retried. UDP is
-unencrypted and best-effort: successful sends do not confirm delivery, and
-an unreachable receiver may not produce an error. Use a trusted network
-and configure the receiver to accept UDP on the selected port.
+### HTTP JSON drop destination
+
+Set `drop_http_url` to the complete HTTPS API endpoint, for example
+`https://api.example.com/v1/firewall/drops`. No path is appended. The default
+empty string disables forwarding. Remote delivery is JSON POST only, not
+syslog; remove the superseded `drop_syslog` key from earlier configurations.
+The local `drop_log` remains required and unchanged for rotation and
+`--propose-rules`.
+
+Optionally set `drop_http_token` directly in the firewall YAML to the bearer
+token (without the `Bearer ` prefix). Empty or omitted disables authentication.
+Protect the YAML with mode 0600 and keep it out of source control. Tokens must
+not contain whitespace or control characters. Credentials, query strings and fragments
+are forbidden in the endpoint URL. HTTPS certificates are verified using the
+host trust store, and redirects are not followed. Tokens and receiver response
+bodies are not logged. Restart the daemon after changing the URL or token.
+
+The receiver must accept:
+
+```http
+POST /v1/firewall/drops
+Content-Type: application/json
+Authorization: Bearer <token>
+```
+
+`Authorization` is omitted when `drop_http_token` is empty. Example body:
+
+```json
+{
+  "schema_version": 1,
+  "events": [
+    {
+      "event_id": "ea39c6c0-7de7-47cb-b8d7-258978501edf",
+      "timestamp": "2026-12-02T09:00:00.123456789Z",
+      "hostname": "docker-host-01",
+      "interface": "veth_app",
+      "action": "DROP",
+      "direction": "ingress",
+      "ip_version": 4,
+      "source": {"ip": "10.0.0.2", "port": 42000},
+      "destination": {"ip": "203.0.113.10", "port": 443},
+      "protocol": 6,
+      "tcp_flags": ["SYN"],
+      "packet_bytes": 60,
+      "rule_id": "deny-external-https",
+      "policy_generation": 1,
+      "reason": "rule-deny"
+    }
+  ]
+}
+```
+
+`timestamp` is the packet event time in UTC RFC3339 with up to nanosecond
+precision. Each event gets a UUID v4 `event_id`, retained across retries.
+`action` is `DROP` or `WOULD_DROP`; direction uses the same host-veth meanings
+as enforcement (`ingress`: container to network; `egress`: network to container).
+`ip_version` is 4 or 6 and `protocol` is the numeric IP protocol. Missing IP
+version, addresses or protocol are JSON `null`. Ports are integers 0-65535
+for TCP, UDP and SCTP, otherwise `null`; unavailable transport fields on
+malformed/unsupported packets are also `null`. `tcp_flags` is present only for
+available TCP metadata: an array of FIN, SYN, RST, PSH, ACK, URG, ECE and CWR
+names, or `[]` for no flags. `packet_bytes` is the length reported by the
+firewall. `rule_id` is the matched rule, `default`, or
+`generation:N/rule:N` when the generation can no longer be resolved.
+`policy_generation` is the event's numeric generation. `reason` is one of
+`default-deny`, `rule-deny`, `malformed`, `unsupported-or-fragment`,
+`state-table-full` or `policy-unavailable`.
+
+Requests contain 1-500 events and at most 1 MiB of JSON. `204 No Content`
+acknowledges the entire batch; the receiver should reject invalid batches
+atomically. `413` causes splitting into smaller batches; a single rejected
+event is discarded with an error. Network failures, timeouts, `429` and `5xx`
+are retried with exponential backoff (1-30 seconds), honoring a longer
+`Retry-After` delay in seconds or HTTP-date form. All other statuses, including
+`400`, `401`, `403`, redirects and unexpected `2xx`, discard that batch with
+an explicit error. The receiver should deduplicate by `event_id`, since a
+lost acknowledgement can cause duplicate delivery.
+
+A separate worker sends requests with a 5-second timeout, so HTTP latency
+never blocks local logging, IPFIX polling or policy updates. Pending events
+are held only in memory, bounded by 4096 events or 4 MiB of event JSON,
+including the in-flight batch. When full, new remote events are discarded.
+Oversized events, permanent rejections and queue overflow are reported with
+a cumulative discarded-event count. Shutdown attempts to drain within the
+service's existing 2-second shutdown budget and reports pending events it
+cannot deliver. Delivery is not durable across restarts or crashes; the local
+log is not automatically replayed. None of these failures changes firewall
+enforcement or disables local logging.
+
+### Local drop log rotation
 
 Debian packages install `/etc/logrotate.d/veth-manager` and depend on `logrotate`.
 The default `/var/log/veth-manager/firewall-drops.log` rotates daily or when it
