@@ -140,9 +140,9 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if c.DropHTTPURL != "" {
 		u, err := url.Parse(c.DropHTTPURL)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil ||
 			u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.HasSuffix(u.Host, ":") {
-			return c, fmt.Errorf("drop_http_url must be an HTTPS endpoint without credentials, query or fragment")
+			return c, fmt.Errorf("drop_http_url must be an HTTP or HTTPS endpoint without credentials, query or fragment")
 		}
 		if u.Port() != "" {
 			port, err := strconv.Atoi(u.Port())

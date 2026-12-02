@@ -1019,7 +1019,8 @@ must exist; the supplied systemd drop-in creates the default log directory.
 
 ### HTTP JSON drop destination
 
-Set `drop_http_url` to the complete HTTPS API endpoint, for example
+Set `drop_http_url` to the complete HTTP or HTTPS API endpoint, for example
+`http://192.0.2.20:8000/v1/firewall/drops` or
 `https://api.example.com/v1/firewall/drops`. No path is appended. The default
 empty string disables forwarding. Remote delivery is JSON POST only, not
 syslog; remove the superseded `drop_syslog` key from earlier configurations.
@@ -1031,7 +1032,8 @@ token (without the `Bearer ` prefix). Empty or omitted disables authentication.
 Protect the YAML with mode 0600 and keep it out of source control. Tokens must
 not contain whitespace or control characters. Credentials, query strings and fragments
 are forbidden in the endpoint URL. HTTPS certificates are verified using the
-host trust store, and redirects are not followed. Tokens and receiver response
+host trust store, and redirects are not followed. HTTP sends drop data and any
+bearer token unencrypted; use it only on a trusted network. Tokens and receiver response
 bodies are not logged. Restart the daemon after changing the URL or token.
 
 The receiver must accept:

@@ -93,7 +93,10 @@ func TestFirewallDefaultsAndDisabledConfig(t *testing.T) {
 func TestDropHTTPDestination(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "firewall.yaml")
 	base := "enabled: true\nmanual_rules: manual.yaml\nsando_rules: sando.yaml\ndrop_log: drops.log\n"
-	for _, destination := range []string{"", "https://api.example.com/v1/firewall/drops", "https://192.0.2.20:8443/drops", "https://[2001:db8::20]:443/v1/firewall/drops"} {
+	for _, destination := range []string{"",
+		"http://api.example.com/v1/firewall/drops", "http://192.0.2.20:8000/drops", "http://[2001:db8::20]:8080/v1/firewall/drops",
+		"https://api.example.com/v1/firewall/drops", "https://192.0.2.20:8443/drops", "https://[2001:db8::20]:443/v1/firewall/drops",
+	} {
 		if err := os.WriteFile(path, []byte(base+fmt.Sprintf("drop_http_url: %q\n", destination)), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -103,7 +106,10 @@ func TestDropHTTPDestination(t *testing.T) {
 		}
 	}
 	for _, destination := range []string{
-		"api.example.com/drops", "http://api.example.com/drops", "https:///drops",
+		"api.example.com/drops", "ftp://api.example.com/drops", "https:///drops", "http:///drops",
+		"http://api.example.com:0/drops", "http://api.example.com:65536/drops",
+		"http://user:password@api.example.com/drops", "http://api.example.com/drops?token=x",
+		"http://api.example.com/drops#fragment",
 		"https://api.example.com:0/drops", "https://api.example.com:65536/drops",
 		"https://api.example.com:/drops", "https://api.example.com:syslog/drops",
 		"https://user:password@api.example.com/drops", "https://api.example.com/drops?token=x",
@@ -131,12 +137,14 @@ func TestDropHTTPDestination(t *testing.T) {
 			t.Fatalf("accepted invalid HTTP configuration %q", content)
 		}
 	}
-	if err := os.WriteFile(path, []byte(base+"drop_http_url: https://api.example.com/drops\ndrop_http_token: 'test-token=='\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	c, err := LoadConfig(path)
-	if err != nil || c.DropHTTPToken != "test-token==" {
-		t.Fatalf("inline token was not preserved: %v", err)
+	for _, scheme := range []string{"http", "https"} {
+		if err := os.WriteFile(path, []byte(base+"drop_http_url: "+scheme+"://api.example.com/drops\ndrop_http_token: 'test-token=='\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := LoadConfig(path)
+		if err != nil || c.DropHTTPToken != "test-token==" {
+			t.Fatalf("%s inline token was not preserved: %v", scheme, err)
+		}
 	}
 }
 

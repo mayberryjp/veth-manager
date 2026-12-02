@@ -18,8 +18,9 @@ sando_assignment: endpoint
 sando_poll: false
 sando_poll_interval: 60s
 drop_log: /var/log/veth-manager/firewall-drops.log
-# Optional JSON POST destination; empty disables forwarding.
+# Optional HTTP or HTTPS JSON POST destination; empty disables forwarding.
 # Example: "https://api.example.com/v1/firewall/drops".
+# HTTP sends drop data and any bearer token unencrypted; use a trusted network.
 drop_http_url: ""
 # Optional bearer token; empty omits Authorization.
 # Protect this configuration with mode 0600; never put the token in the URL.
