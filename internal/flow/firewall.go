@@ -1,9 +1,11 @@
 package flow
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"os"
 	"strings"
@@ -59,10 +61,18 @@ func (s *Service) EnableFirewall(p *firewall.Policy) error {
 	if err != nil {
 		return errors.Join(err, f.Close())
 	}
+	var remote net.Conn
+	if p.Config.DropSyslog != "" {
+		remote, err = net.DialTimeout("udp", p.Config.DropSyslog, time.Second)
+		if err != nil {
+			return errors.Join(fmt.Errorf("connect firewall drop syslog: %w", err), f.Close())
+		}
+	}
 	initial := *p
 	initial.Generation = 1
 	s.options.firewall = &initial
 	s.dropLog = f
+	s.dropSyslog = remote
 	s.logHost = host
 	return nil
 }
@@ -219,6 +229,9 @@ func (s *Service) logDrops(o *observed) error {
 		return fmt.Errorf("meter %s has no firewall drop reader", o.iface.Name)
 	}
 	drops, readErr := m.ReadDrops()
+	var forwardErr error
+	failedForwards := 0
+	forwardDeadline := time.Now().Add(100 * time.Millisecond)
 	for i, drop := range drops {
 		policy := o.firewall
 		if policy == nil {
@@ -228,9 +241,31 @@ func (s *Service) logDrops(o *observed) error {
 			policy = o.previousFirewall
 		}
 		timestamp := time.Unix(0, s.export.bootUnixNS+int64(drop.Time))
-		if err := writeDrop(s.dropLog, s.logHost, o.iface, policy, drop, timestamp); err != nil {
-			return errors.Join(readErr, fmt.Errorf("write firewall drop log: %w; unlogged_drops=%d", err, len(drops)-i))
+		var line bytes.Buffer
+		err := writeDrop(&line, s.logHost, o.iface, policy, drop, timestamp)
+		if err == nil {
+			_, err = s.dropLog.Write(line.Bytes())
+		}
+		if err != nil {
+			readErr = errors.Join(readErr, fmt.Errorf("write firewall drop log: %w; unlogged_drops=%d", err, len(drops)-i))
+			break
+		}
+		if s.dropSyslog != nil {
+			err := s.dropSyslog.SetWriteDeadline(forwardDeadline)
+			if err == nil {
+				// RFC 3164 priority: local0.warning, one record per UDP datagram.
+				_, err = s.dropSyslog.Write(append([]byte("<132>"), line.Bytes()...))
+			}
+			if err != nil {
+				failedForwards++
+				if forwardErr == nil {
+					forwardErr = err
+				}
+			}
 		}
 	}
-	return readErr
+	if forwardErr != nil {
+		forwardErr = fmt.Errorf("forward firewall drop syslog: %w; unforwarded_drops=%d", forwardErr, failedForwards)
+	}
+	return errors.Join(readErr, forwardErr)
 }

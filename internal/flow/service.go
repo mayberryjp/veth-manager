@@ -48,6 +48,7 @@ type Service struct {
 	nextRetry   time.Time
 	exportError error
 	dropLog     *os.File
+	dropSyslog  net.Conn
 	logHost     string
 }
 
@@ -399,6 +400,10 @@ func (s *Service) Close() error {
 	if s.dropLog != nil {
 		errs = append(errs, s.dropLog.Sync(), s.dropLog.Close())
 		s.dropLog = nil
+	}
+	if s.dropSyslog != nil {
+		errs = append(errs, s.dropSyslog.Close())
+		s.dropSyslog = nil
 	}
 	return errors.Join(errs...)
 }

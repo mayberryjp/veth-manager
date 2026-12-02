@@ -18,3 +18,5 @@ sando_assignment: endpoint
 sando_poll: false
 sando_poll_interval: 60s
 drop_log: /var/log/veth-manager/firewall-drops.log
+# Optional UDP syslog copy; empty disables forwarding. IPv6: "[2001:db8::20]:514".
+drop_syslog: ""

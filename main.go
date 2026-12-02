@@ -273,7 +273,8 @@ func run(log *slog.Logger) (runErr error) {
 				"audit_mode", firewallSettings.AuditMode,
 				"enforcement_direction", firewallSettings.EnforcementDirection,
 				"sando_assignment", firewallSettings.SandoAssignment,
-				"permit_all_icmp", firewallSettings.PermitAllICMP, "drop_log", firewallSettings.DropLog)
+				"permit_all_icmp", firewallSettings.PermitAllICMP, "drop_log", firewallSettings.DropLog,
+				"drop_syslog", firewallSettings.DropSyslog)
 		}
 		ticker := time.NewTicker(monitoring.PollInterval())
 		defer ticker.Stop()

@@ -29,6 +29,7 @@ type Config struct {
 	SandoPoll            bool   `yaml:"sando_poll"`
 	SandoPollInterval    string `yaml:"sando_poll_interval"`
 	DropLog              string `yaml:"drop_log"`
+	DropSyslog           string `yaml:"drop_syslog"`
 }
 
 type Rule struct {
@@ -131,6 +132,12 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if c.Enabled && (c.ManualRules == "" || c.SandoRules == "" || c.DropLog == "") {
 		return c, fmt.Errorf("manual_rules, sando_rules and drop_log are required")
+	}
+	if c.DropSyslog != "" {
+		destination, err := netip.ParseAddrPort(c.DropSyslog)
+		if err != nil || destination.Port() == 0 || destination.Addr().IsUnspecified() || destination.Addr().IsMulticast() {
+			return c, fmt.Errorf("drop_syslog must be IP:port or [IPv6]:port with a unicast destination and port between 1 and 65535")
+		}
 	}
 	if _, err := direction(c.SandoDirection); err != nil {
 		return c, fmt.Errorf("sando_direction: %w", err)

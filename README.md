@@ -647,6 +647,7 @@ sando_assignment: endpoint
 sando_poll: false
 sando_poll_interval: 60s
 drop_log: /var/log/veth-manager/firewall-drops.log
+drop_syslog: "" # Optional UDP syslog destination, e.g. "192.0.2.20:514".
 ```
 
 Rule/log paths are relative to this configuration file unless absolute.
@@ -1014,6 +1015,20 @@ records. Logs use a separate 1 MiB ring per veth; overflow and write failures
 are explicit daemon errors, never permission to pass traffic. The daemon
 opens the log in append mode (new files 0600). Parent directories
 must exist; the supplied systemd drop-in creates the default log directory.
+
+Set `drop_syslog` to a unicast `IP:port` (for example `192.0.2.20:514`)
+or `[IPv6]:port` (for example `[2001:db8::20]:514`) to also forward each
+logged `DROP`/`WOULD_DROP` event to a remote syslog server over UDP.
+The default empty string disables forwarding; the local `drop_log` remains
+required and unchanged for rotation and `--propose-rules`. Restart the daemon
+after changing the destination. Each datagram contains the same syslog-style
+line prefixed with `<132>` (`local0.warning`). Sends share a 100 ms deadline per
+drop batch;
+send failures are reported as daemon errors without stopping local logging
+or changing enforcement. Failed sends are not queued or retried. UDP is
+unencrypted and best-effort: successful sends do not confirm delivery, and
+an unreachable receiver may not produce an error. Use a trusted network
+and configure the receiver to accept UDP on the selected port.
 
 Debian packages install `/etc/logrotate.d/veth-manager` and depend on `logrotate`.
 The default `/var/log/veth-manager/firewall-drops.log` rotates daily or when it

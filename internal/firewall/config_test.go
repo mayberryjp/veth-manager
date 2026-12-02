@@ -90,6 +90,32 @@ func TestFirewallDefaultsAndDisabledConfig(t *testing.T) {
 	}
 }
 
+func TestDropSyslogDestination(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "firewall.yaml")
+	base := "enabled: true\nmanual_rules: manual.yaml\nsando_rules: sando.yaml\ndrop_log: drops.log\n"
+	for _, destination := range []string{"", "192.0.2.20:514", "192.0.2.20:65535", "[2001:db8::20]:1514"} {
+		if err := os.WriteFile(path, []byte(base+fmt.Sprintf("drop_syslog: %q\n", destination)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := LoadConfig(path)
+		if err != nil || c.DropSyslog != destination {
+			t.Fatalf("destination %q: %+v %v", destination, c, err)
+		}
+	}
+	for _, destination := range []string{
+		"192.0.2.20", "192.0.2.20:0", "192.0.2.20:65536", "192.0.2.20:syslog",
+		"192.0.2.20:-1", ":514", "syslog.example:514", "udp://192.0.2.20:514",
+		"2001:db8::20:514", "[2001:db8::20]:0", "0.0.0.0:514", "[::]:514", "224.0.0.1:514",
+	} {
+		if err := os.WriteFile(path, []byte(base+fmt.Sprintf("drop_syslog: %q\n", destination)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "drop_syslog") {
+			t.Fatalf("accepted destination %q: %v", destination, err)
+		}
+	}
+}
+
 func TestSandoSyncPreservesSemanticsAndManualPrecedence(t *testing.T) {
 	c := fixture(t)
 	manual := "rules:\n  - id: manual-deny\n    direction: ingress\n    action: deny\n    source: '*'\n    destination: '*'\n    protocol: tcp\n    destination_port: '443'\n"
