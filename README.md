@@ -1099,7 +1099,7 @@ lost acknowledgement can cause duplicate delivery.
 
 A separate worker sends requests with a 5-second timeout, so HTTP latency
 never blocks local logging, IPFIX polling or policy updates. The worker caches
-DNS address results and lookup failures for one minute, avoiding repeated A/AAAA
+DNS address results and lookup failures for one hour, avoiding repeated A/AAAA
 queries when the receiver closes connections. It retains IPv4/IPv6 support,
 the original HTTP Host header and HTTPS certificate hostname verification.
 New connections refresh expired results; existing keep-alive connections can

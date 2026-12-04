@@ -121,7 +121,7 @@ func (c *dropHTTPDNSCache) resolve(ctx context.Context, host string) ([]net.IPAd
 		err = fmt.Errorf("resolve HTTP firewall drop host %s: no addresses", host)
 	}
 	c.host, c.ips, c.err = host, ips, err
-	c.expires = c.now().Add(time.Minute)
+	c.expires = c.now().Add(time.Hour)
 	return ips, err
 }
 

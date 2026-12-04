@@ -150,7 +150,8 @@ func TestDropHTTPDNSCacheRefreshAndFailure(t *testing.T) {
 			}
 		},
 	}
-	for i := 0; i < 1000; i++ {
+	for _, elapsed := range []time.Duration{0, time.Minute, 59*time.Minute - time.Nanosecond} {
+		now = now.Add(elapsed)
 		ips, err := cache.resolve(context.Background(), "drops.example")
 		if err != nil || len(ips) != 1 || ips[0].String() != "192.0.2.1" {
 			t.Fatalf("cached address: %v %v", ips, err)
@@ -159,8 +160,9 @@ func TestDropHTTPDNSCacheRefreshAndFailure(t *testing.T) {
 	if lookups != 1 {
 		t.Fatalf("positive cache: got %d lookups; want 1", lookups)
 	}
-	now = now.Add(time.Minute)
-	for i := 0; i < 1000; i++ {
+	now = now.Add(time.Nanosecond)
+	for _, elapsed := range []time.Duration{0, time.Minute, 59*time.Minute - time.Nanosecond} {
+		now = now.Add(elapsed)
 		if _, err := cache.resolve(context.Background(), "drops.example"); !errors.Is(err, dnsErr) {
 			t.Fatalf("DNS error hidden: %v", err)
 		}
@@ -168,7 +170,7 @@ func TestDropHTTPDNSCacheRefreshAndFailure(t *testing.T) {
 	if lookups != 2 {
 		t.Fatalf("negative cache: got %d lookups; want 2", lookups)
 	}
-	now = now.Add(time.Minute)
+	now = now.Add(time.Nanosecond)
 	ips, err := cache.resolve(context.Background(), "drops.example")
 	if err != nil || len(ips) != 1 || ips[0].String() != "2001:db8::1" || lookups != 3 {
 		t.Fatalf("DNS recovery: ips=%v error=%v lookups=%d", ips, err, lookups)
