@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -95,6 +97,67 @@ type dropHTTPExporter struct {
 	lossErr  error
 }
 
+type dropHTTPDNSCache struct {
+	mu      sync.Mutex
+	lookup  func(context.Context, string) ([]net.IPAddr, error)
+	now     func() time.Time
+	host    string
+	expires time.Time
+	ips     []net.IPAddr
+	err     error
+}
+
+func (c *dropHTTPDNSCache) resolve(ctx context.Context, host string) ([]net.IPAddr, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if host == c.host && c.now().Before(c.expires) {
+		return c.ips, c.err
+	}
+	ips, err := c.lookup(ctx, host)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err == nil && len(ips) == 0 {
+		err = fmt.Errorf("resolve HTTP firewall drop host %s: no addresses", host)
+	}
+	c.host, c.ips, c.err = host, ips, err
+	c.expires = c.now().Add(time.Minute)
+	return ips, err
+}
+
+func (c *dropHTTPDNSCache) dialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	dialer := net.Dialer{}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return dialer.DialContext(ctx, network, address)
+	}
+	ips, err := c.resolve(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	var errs []error
+	for i, ip := range ips {
+		// Share the connection budget so an unreachable address cannot starve fallback.
+		deadline, _ := ctx.Deadline()
+		attempt, stop := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(ips)-i))
+		conn, err := dialer.DialContext(attempt, network, net.JoinHostPort(ip.String(), port))
+		stop()
+		if err == nil {
+			return conn, nil
+		}
+		errs = append(errs, err)
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, errors.Join(errs...)
+}
+
 func newDropHTTPExporter(c firewall.Config) (*dropHTTPExporter, error) {
 	if c.DropHTTPURL == "" {
 		return nil, nil
@@ -108,6 +171,7 @@ func newDropHTTPExporter(c firewall.Config) (*dropHTTPExporter, error) {
 			return nil, fmt.Errorf("drop_http_token must contain only bearer-token characters")
 		}
 	}
+	dns := &dropHTTPDNSCache{lookup: net.DefaultResolver.LookupIPAddr, now: time.Now}
 	e := &dropHTTPExporter{
 		url: c.DropHTTPURL, token: token, wake: make(chan struct{}, 1), done: make(chan struct{}),
 		client: &http.Client{
@@ -115,6 +179,7 @@ func newDropHTTPExporter(c firewall.Config) (*dropHTTPExporter, error) {
 			Transport: &http.Transport{
 				Proxy: http.ProxyFromEnvironment, TLSHandshakeTimeout: 5 * time.Second,
 				IdleConnTimeout: 30 * time.Second, MaxIdleConnsPerHost: 1,
+				DialContext: dns.dialContext,
 			},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},

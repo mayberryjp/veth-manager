@@ -1098,7 +1098,12 @@ an explicit error. The receiver should deduplicate by `event_id`, since a
 lost acknowledgement can cause duplicate delivery.
 
 A separate worker sends requests with a 5-second timeout, so HTTP latency
-never blocks local logging, IPFIX polling or policy updates. Pending events
+never blocks local logging, IPFIX polling or policy updates. The worker caches
+DNS address results and lookup failures for one minute, avoiding repeated A/AAAA
+queries when the receiver closes connections. It retains IPv4/IPv6 support,
+the original HTTP Host header and HTTPS certificate hostname verification.
+New connections refresh expired results; existing keep-alive connections can
+remain in use. Canceled lookups are not cached. Pending events
 are held only in memory, bounded by 4096 events or 4 MiB of event JSON,
 including the in-flight batch. When full, new remote events are discarded.
 Oversized events, permanent rejections and queue overflow are reported with

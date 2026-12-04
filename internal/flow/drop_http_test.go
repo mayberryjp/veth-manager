@@ -3,9 +3,12 @@ package flow
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -52,6 +56,172 @@ func waitDropHTTP(t *testing.T, e *dropHTTPExporter, predicate func(int, uint64,
 			t.Fatalf("HTTP exporter did not reach expected state: pending=%d lost=%d error=%v", pending, lost, err)
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestDropHTTPDNSCacheAcrossConnections(t *testing.T) {
+	for _, secure := range []bool{false, true} {
+		t.Run("tls="+strconv.FormatBool(secure), func(t *testing.T) {
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				host, _, err := net.SplitHostPort(r.Host)
+				if err != nil || host != "example.com" {
+					t.Errorf("hostname was replaced: %s", r.Host)
+				}
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					t.Error(err)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			server.EnableHTTP2 = false
+			server.Config.SetKeepAlivesEnabled(false)
+			if secure {
+				server.StartTLS()
+			} else {
+				server.Start()
+			}
+			defer server.Close()
+			_, port, err := net.SplitHostPort(server.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			scheme := "http"
+			if secure {
+				scheme = "https"
+			}
+			e, err := newDropHTTPExporter(firewall.Config{DropHTTPURL: scheme + "://example.com:" + port + "/drops"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := e.close(time.Now().Add(time.Second)); err != nil {
+					t.Error(err)
+				}
+			})
+			var lookups atomic.Int32
+			cache := &dropHTTPDNSCache{
+				now: time.Now,
+				lookup: func(ctx context.Context, host string) ([]net.IPAddr, error) {
+					lookups.Add(1)
+					if host != "example.com" {
+						t.Errorf("unexpected DNS host: %s", host)
+					}
+					return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
+				},
+			}
+			transport := e.client.Transport.(*http.Transport)
+			transport.Proxy = nil
+			transport.DialContext = cache.dialContext
+			if secure {
+				roots := x509.NewCertPool()
+				roots.AddCert(server.Certificate())
+				transport.TLSClientConfig = &tls.Config{RootCAs: roots}
+			}
+			attempts := 1000
+			if secure {
+				attempts = 3
+			}
+			for i := 0; i < attempts; i++ {
+				if _, _, err := e.send(context.Background(), [][]byte{[]byte(`{}`)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := lookups.Load(); got != 1 {
+				t.Fatalf("%d new connections caused %d DNS lookups; want 1", attempts, got)
+			}
+		})
+	}
+}
+
+func TestDropHTTPDNSCacheRefreshAndFailure(t *testing.T) {
+	now := time.Now()
+	lookups := 0
+	dnsErr := &net.DNSError{Name: "drops.example", Err: "no such host", IsNotFound: true}
+	cache := &dropHTTPDNSCache{
+		now: func() time.Time { return now },
+		lookup: func(context.Context, string) ([]net.IPAddr, error) {
+			lookups++
+			switch lookups {
+			case 1:
+				return []net.IPAddr{{IP: net.ParseIP("192.0.2.1")}}, nil
+			case 2:
+				return nil, dnsErr
+			default:
+				return []net.IPAddr{{IP: net.ParseIP("2001:db8::1")}}, nil
+			}
+		},
+	}
+	for i := 0; i < 1000; i++ {
+		ips, err := cache.resolve(context.Background(), "drops.example")
+		if err != nil || len(ips) != 1 || ips[0].String() != "192.0.2.1" {
+			t.Fatalf("cached address: %v %v", ips, err)
+		}
+	}
+	if lookups != 1 {
+		t.Fatalf("positive cache: got %d lookups; want 1", lookups)
+	}
+	now = now.Add(time.Minute)
+	for i := 0; i < 1000; i++ {
+		if _, err := cache.resolve(context.Background(), "drops.example"); !errors.Is(err, dnsErr) {
+			t.Fatalf("DNS error hidden: %v", err)
+		}
+	}
+	if lookups != 2 {
+		t.Fatalf("negative cache: got %d lookups; want 2", lookups)
+	}
+	now = now.Add(time.Minute)
+	ips, err := cache.resolve(context.Background(), "drops.example")
+	if err != nil || len(ips) != 1 || ips[0].String() != "2001:db8::1" || lookups != 3 {
+		t.Fatalf("DNS recovery: ips=%v error=%v lookups=%d", ips, err, lookups)
+	}
+}
+
+func TestDropHTTPDNSCacheAddressFallback(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer server.Close()
+	_, port, err := net.SplitHostPort(server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookups := 0
+	cache := &dropHTTPDNSCache{
+		now: time.Now,
+		lookup: func(context.Context, string) ([]net.IPAddr, error) {
+			lookups++
+			return []net.IPAddr{{IP: net.ParseIP("::1")}, {IP: net.ParseIP("127.0.0.1")}}, nil
+		},
+	}
+	conn, err := cache.dialContext(context.Background(), "tcp", "drops.example:"+port)
+	if err != nil {
+		t.Fatalf("unreachable IPv6 address prevented IPv4 fallback: %v", err)
+	}
+	conn.Close()
+	conn, err = cache.dialContext(context.Background(), "tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if lookups != 1 {
+		t.Fatalf("IP literal caused a DNS lookup: %d", lookups)
+	}
+}
+
+func TestDropHTTPDNSCacheCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cache := &dropHTTPDNSCache{
+		now: time.Now,
+		lookup: func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			cancel()
+			return nil, ctx.Err()
+		},
+	}
+	if _, err := cache.resolve(ctx, "drops.example"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation hidden: %v", err)
+	}
+	cache.lookup = func(context.Context, string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
+	}
+	if _, err := cache.resolve(context.Background(), "drops.example"); err != nil {
+		t.Fatalf("canceled lookup poisoned cache: %v", err)
 	}
 }
 
