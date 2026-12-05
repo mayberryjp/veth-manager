@@ -21,9 +21,7 @@ import (
 
 const (
 	dropHTTPBatchLimit = 500
-	dropHTTPBodyLimit  = 1 << 20
-	dropHTTPQueueLimit = 4096
-	dropHTTPQueueBytes = 4 << 20
+	dropHTTPBodyLimit  = 2 << 20
 	dropHTTPPrefix     = `{"schema_version":1,"events":[`
 	dropHTTPSuffix     = `]}`
 )
@@ -88,13 +86,45 @@ type dropHTTPExporter struct {
 	wake       chan struct{}
 	done       chan struct{}
 
-	mu       sync.Mutex
-	pending  [][]byte
-	bytes    int
-	stopping bool
-	lastErr  error
-	lost     uint64
-	lossErr  error
+	mu        sync.Mutex
+	pending   [][]byte
+	windows   []uint64
+	buffered  [][]byte
+	known     map[dropPattern]struct{}
+	window    uint64
+	nextFlush time.Time
+	stopping  bool
+	lastErr   error
+	lost      uint64
+	lossErr   error
+}
+
+type dropPattern struct {
+	iface, action, direction, rule, reason string
+	source, destination                    [16]byte
+	destinationPort                        uint16
+	family, protocol, flags                uint8
+	generation                             uint32
+}
+
+func patternForDrop(iface Interface, drop Drop, details dropDetails) dropPattern {
+	p := dropPattern{
+		iface: iface.Name, action: details.action, direction: details.direction,
+		rule: details.rule, reason: details.reason, generation: drop.Generation,
+	}
+	if drop.Family == 4 || drop.Family == 6 {
+		p.family, p.protocol = drop.Family, drop.Protocol
+		p.source, p.destination = drop.Source, drop.Destination
+		if drop.Reason != 2 && drop.Reason != 3 {
+			if drop.Protocol == 6 || drop.Protocol == 17 || drop.Protocol == 132 {
+				p.destinationPort = drop.DestinationPort
+			}
+			if drop.Protocol == 6 {
+				p.flags = drop.TCPFlags
+			}
+		}
+	}
+	return p
 }
 
 type dropHTTPDNSCache struct {
@@ -174,6 +204,7 @@ func newDropHTTPExporter(c firewall.Config) (*dropHTTPExporter, error) {
 	dns := &dropHTTPDNSCache{lookup: net.DefaultResolver.LookupIPAddr, now: time.Now}
 	e := &dropHTTPExporter{
 		url: c.DropHTTPURL, token: token, wake: make(chan struct{}, 1), done: make(chan struct{}),
+		known: make(map[dropPattern]struct{}), nextFlush: time.Now().Add(time.Hour),
 		client: &http.Client{
 			Timeout: 5 * time.Second,
 			Transport: &http.Transport{
@@ -206,15 +237,19 @@ func (e *dropHTTPExporter) recordLoss(count int, err error) {
 
 func (e *dropHTTPExporter) enqueue(events [][]byte) {
 	e.mu.Lock()
+	e.enqueueLocked(events, 0)
+	e.mu.Unlock()
+	e.notify()
+}
+
+func (e *dropHTTPExporter) enqueueLocked(events [][]byte, window uint64) {
 	for _, event := range events {
 		var err error
 		switch {
 		case e.stopping:
 			err = fmt.Errorf("HTTP firewall drop exporter is shutting down")
 		case len(event)+len(dropHTTPPrefix)+len(dropHTTPSuffix) > dropHTTPBodyLimit:
-			err = fmt.Errorf("HTTP firewall drop event exceeds 1 MiB request limit")
-		case len(e.pending) >= dropHTTPQueueLimit || e.bytes+len(event) > dropHTTPQueueBytes:
-			err = fmt.Errorf("HTTP firewall drop queue full (4096 events or 4 MiB)")
+			err = fmt.Errorf("HTTP firewall drop event exceeds 2 MiB request limit")
 		}
 		if err != nil {
 			e.lost++
@@ -222,7 +257,63 @@ func (e *dropHTTPExporter) enqueue(events [][]byte) {
 			continue
 		}
 		e.pending = append(e.pending, event)
-		e.bytes += len(event)
+		e.windows = append(e.windows, window)
+	}
+}
+
+func (e *dropHTTPExporter) flushBufferedLocked() {
+	if len(e.buffered) == 0 {
+		return
+	}
+	e.window++
+	e.enqueueLocked(e.buffered, e.window)
+	e.buffered = nil
+}
+
+func (e *dropHTTPExporter) flushDueLocked(now time.Time) {
+	if now.Before(e.nextFlush) {
+		return
+	}
+	e.flushBufferedLocked()
+	e.nextFlush = e.nextFlush.Add((now.Sub(e.nextFlush)/time.Hour + 1) * time.Hour)
+}
+
+type encodedDrop struct {
+	event   []byte
+	pattern dropPattern
+}
+
+func (e *dropHTTPExporter) encode(host string, iface Interface, drop Drop, timestamp time.Time, details dropDetails) (encodedDrop, error) {
+	event, err := encodeDropEvent(host, iface, drop, timestamp, details)
+	if err != nil {
+		e.recordLoss(1, fmt.Errorf("encode HTTP firewall drop: %w", err))
+		return encodedDrop{}, err
+	}
+	return encodedDrop{event: event, pattern: patternForDrop(iface, drop, details)}, nil
+}
+
+func (e *dropHTTPExporter) record(host string, iface Interface, drop Drop, timestamp time.Time, details dropDetails) {
+	event, err := e.encode(host, iface, drop, timestamp, details)
+	if err != nil {
+		return
+	}
+	e.recordEvents([]encodedDrop{event})
+}
+
+func (e *dropHTTPExporter) recordEvents(events []encodedDrop) {
+	e.mu.Lock()
+	e.flushDueLocked(time.Now())
+	for _, drop := range events {
+		_, known := e.known[drop.pattern]
+		if e.stopping || len(drop.event)+len(dropHTTPPrefix)+len(dropHTTPSuffix) > dropHTTPBodyLimit || !known {
+			before := len(e.pending)
+			e.enqueueLocked([][]byte{drop.event}, 0)
+			if len(e.pending) > before {
+				e.known[drop.pattern] = struct{}{}
+			}
+		} else {
+			e.buffered = append(e.buffered, drop.event)
+		}
 	}
 	e.mu.Unlock()
 	e.notify()
@@ -232,12 +323,12 @@ func (e *dropHTTPExporter) batch(limit int) ([][]byte, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	size, count := len(dropHTTPPrefix)+len(dropHTTPSuffix), 0
-	for _, event := range e.pending {
+	for i, event := range e.pending {
 		extra := len(event)
 		if count > 0 {
 			extra++
 		}
-		if count >= limit || size+extra > dropHTTPBodyLimit {
+		if count >= limit || size+extra > dropHTTPBodyLimit || (i > 0 && e.windows[i] != e.windows[0]) {
 			break
 		}
 		count++
@@ -249,13 +340,14 @@ func (e *dropHTTPExporter) batch(limit int) ([][]byte, bool) {
 func (e *dropHTTPExporter) complete(batch [][]byte, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for i, event := range batch {
-		e.bytes -= len(event)
+	for i := range batch {
 		e.pending[i] = nil
 	}
 	e.pending = e.pending[len(batch):]
+	e.windows = e.windows[len(batch):]
 	if len(e.pending) == 0 {
 		e.pending = nil
+		e.windows = nil
 	}
 	e.lastErr = nil
 	if err != nil {
@@ -312,9 +404,21 @@ func (e *dropHTTPExporter) send(ctx context.Context, batch [][]byte) (int, time.
 
 func (e *dropHTTPExporter) run(ctx context.Context) {
 	defer close(e.done)
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	flush := func() {
+		e.mu.Lock()
+		e.flushDueLocked(time.Now())
+		e.mu.Unlock()
+	}
 	limit, backoff := dropHTTPBatchLimit, time.Second
+	var batch [][]byte
 	for {
-		batch, stopping := e.batch(limit)
+		flush()
+		var stopping bool
+		if len(batch) == 0 {
+			batch, stopping = e.batch(limit)
+		}
 		if len(batch) == 0 {
 			if stopping {
 				return
@@ -324,6 +428,8 @@ func (e *dropHTTPExporter) run(ctx context.Context) {
 				return
 			case <-e.wake:
 				continue
+			case <-ticker.C:
+				continue
 			}
 		}
 		status, retryAfter, err := e.send(ctx, batch)
@@ -332,15 +438,18 @@ func (e *dropHTTPExporter) run(ctx context.Context) {
 		}
 		if err == nil {
 			e.complete(batch, nil)
+			batch = nil
 			backoff = time.Second
 			continue
 		}
 		if status == http.StatusRequestEntityTooLarge && len(batch) > 1 {
 			limit = max(1, len(batch)/2)
+			batch = batch[:limit]
 			continue
 		}
 		if status != 0 && status != http.StatusTooManyRequests && (status < 500 || status > 599) {
 			e.complete(batch, err)
+			batch = nil
 			backoff = time.Second
 			continue
 		}
@@ -348,11 +457,17 @@ func (e *dropHTTPExporter) run(ctx context.Context) {
 		e.lastErr = err
 		e.mu.Unlock()
 		timer := time.NewTimer(max(backoff, retryAfter))
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
+	waitRetry:
+		for {
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-ticker.C:
+				flush()
+			case <-timer.C:
+				break waitRetry
+			}
 		}
 		backoff = min(30*time.Second, backoff*2)
 	}
@@ -360,6 +475,7 @@ func (e *dropHTTPExporter) run(ctx context.Context) {
 
 func (e *dropHTTPExporter) close(deadline time.Time) error {
 	e.mu.Lock()
+	e.flushBufferedLocked()
 	e.stopping = true
 	e.mu.Unlock()
 	e.notify()
@@ -374,7 +490,7 @@ func (e *dropHTTPExporter) close(deadline time.Time) error {
 	e.cancel()
 	e.client.CloseIdleConnections()
 	e.mu.Lock()
-	pending := len(e.pending)
+	pending := len(e.pending) + len(e.buffered)
 	e.mu.Unlock()
 	var incomplete error
 	if pending > 0 {

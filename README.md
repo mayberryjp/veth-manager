@@ -1087,7 +1087,21 @@ firewall. `rule_id` is the matched rule, `default`, or
 `default-deny`, `rule-deny`, `malformed`, `unsupported-or-fragment`,
 `state-table-full` or `policy-unavailable`.
 
-Requests contain 1-500 events and at most 1 MiB of JSON. `204 No Content`
+The first occurrence of a drop pattern is queued immediately. New patterns
+collected in one interface poll are queued together for bulk requests, not
+sent as one request per unique flow. A request may mix different patterns.
+Known patterns
+are kept in memory until restart, matching interface, action, direction,
+source/destination IPs, destination port, protocol, TCP flags, rule, reason
+and policy generation. Source port and packet size do not distinguish patterns.
+Subsequent occurrences are buffered as individual events with their original
+timestamps and unique UUIDs. Every 60 minutes from exporter startup, the
+current buffer is moved to the delivery queue and cleared; known patterns
+remain. Each hourly upload contains only that window's occurrences, never
+cumulative historical counts. Separate windows are not combined in a request.
+Failed deliveries remain queued independently of the next hour's buffer.
+
+Requests contain 1-500 events and at most 2 MiB of JSON. `204 No Content`
 acknowledges the entire batch; the receiver should reject invalid batches
 atomically. `413` causes splitting into smaller batches; a single rejected
 event is discarded with an error. Network failures, timeouts, `429` and `5xx`
@@ -1096,6 +1110,10 @@ are retried with exponential backoff (1-30 seconds), honoring a longer
 `400`, `401`, `403`, redirects and unexpected `2xx`, discard that batch with
 an explicit error. The receiver should deduplicate by `event_id`, since a
 lost acknowledgement can cause duplicate delivery.
+Retries preserve the encoded events, including their IDs and timestamps.
+The receiver uses original timestamps for pattern counts and first/last-seen
+times, but Live drops appears in arrival order, so buffered events appear when
+uploaded. Receiver retention remains 30 days from receipt.
 
 A separate worker sends requests with a 5-second timeout, so HTTP latency
 never blocks local logging, IPFIX polling or policy updates. The worker caches
@@ -1103,13 +1121,15 @@ DNS address results and lookup failures for one hour, avoiding repeated A/AAAA
 queries when the receiver closes connections. It retains IPv4/IPv6 support,
 the original HTTP Host header and HTTPS certificate hostname verification.
 New connections refresh expired results; existing keep-alive connections can
-remain in use. Canceled lookups are not cached. Pending events
-are held only in memory, bounded by 4096 events or 4 MiB of event JSON,
-including the in-flight batch. When full, new remote events are discarded.
-Oversized events, permanent rejections and queue overflow are reported with
-a cumulative discarded-event count. Shutdown attempts to drain within the
-service's existing 2-second shutdown budget and reports pending events it
-cannot deliver. Delivery is not durable across restarts or crashes; the local
+remain in use. Canceled lookups are not cached. Known patterns, buffered events
+and pending deliveries are held only in memory without a capacity limit.
+Busy firewalls or prolonged receiver outages can therefore consume substantial
+memory. Oversized events and permanent rejections are reported with
+a cumulative discarded-event count. Shutdown also queues the current partial
+hour and attempts to drain within the service's existing 2-second shutdown
+budget, reporting pending events it cannot deliver.
+Delivery is not durable across restarts or crashes; known patterns are
+relearned after restart and the local
 log is not automatically replayed. None of these failures changes firewall
 enforcement or disables local logging.
 

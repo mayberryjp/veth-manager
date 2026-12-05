@@ -362,6 +362,70 @@ func TestDropHTTPNullableFieldsAndRuleMapping(t *testing.T) {
 	}
 }
 
+func TestDropHTTPNewPatternsFromOnePollAreBulkUploaded(t *testing.T) {
+	requests := make(chan []dropEvent, 3)
+	e := testDropHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+		var envelope struct {
+			Events []dropEvent `json:"events"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&envelope); err != nil {
+			t.Error(err)
+		}
+		requests <- envelope.Events
+		w.WriteHeader(http.StatusNoContent)
+	})
+	file, err := os.Create(filepath.Join(t.TempDir(), "drops.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	drops := make([]Drop, 501)
+	for i := range drops {
+		drops[i] = Drop{
+			Key:  Key{Family: 4, Protocol: 6, DestinationPort: uint16(i)},
+			Time: uint64(i), Direction: 1, TCPFlags: 2,
+		}
+	}
+	repeat := drops[0]
+	repeat.SourcePort = 1234
+	drops = append(drops, repeat)
+	s := &Service{
+		options: meterOptions{firewall: &firewall.Policy{}},
+		dropLog: file, dropHTTP: e, logHost: "host",
+	}
+	if err := s.logDrops(&observed{
+		iface: Interface{Name: "veth_app"}, meter: &dropEventMeter{drops: drops},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool {
+		return pending == 0 && lost == 0 && err == nil
+	})
+	ids := make(map[string]bool)
+	for _, count := range []int{500, 1} {
+		select {
+		case events := <-requests:
+			if len(events) != count {
+				t.Fatalf("poll was not bulk uploaded: got %d events, want %d", len(events), count)
+			}
+			for _, event := range events {
+				if ids[event.EventID] {
+					t.Fatal("different records reused an event UUID")
+				}
+				ids[event.EventID] = true
+			}
+		case <-time.After(time.Second):
+			t.Fatal("missing bulk drop request")
+		}
+	}
+	e.mu.Lock()
+	known, buffered := len(e.known), len(e.buffered)
+	e.mu.Unlock()
+	if known != 501 || buffered != 1 {
+		t.Fatalf("bulk ingestion changed repeat buffering: known=%d buffered=%d", known, buffered)
+	}
+}
+
 func TestDropHTTPRetriesPreserveBatchAndHonorRetryAfter(t *testing.T) {
 	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
@@ -390,10 +454,12 @@ func TestDropHTTPRetriesPreserveBatchAndHonorRetryAfter(t *testing.T) {
 			if err := e.status(); err == nil || !strings.Contains(err.Error(), "HTTP "+strconv.Itoa(status)) {
 				t.Fatalf("temporary HTTP failure not surfaced: %v", err)
 			}
+			e.enqueue([][]byte{[]byte(`{"event_id":"arrived-during-retry"}`)})
 			waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool { return pending == 0 && lost == 0 && err == nil })
 			mu.Lock()
 			defer mu.Unlock()
-			if len(bodies) != 2 || !bytes.Equal(bodies[0], bodies[1]) || times[1].Sub(times[0]) < 2*time.Second {
+			if len(bodies) != 3 || !bytes.Equal(bodies[0], bodies[1]) || times[1].Sub(times[0]) < 2*time.Second ||
+				!bytes.Contains(bodies[2], []byte("arrived-during-retry")) {
 				t.Fatalf("retry changed body/IDs or ignored Retry-After: bodies=%q times=%v", bodies, times)
 			}
 			if err := e.close(time.Now().Add(time.Second)); err != nil {
@@ -415,12 +481,13 @@ func TestDropHTTPBatchLimitsAnd413Splitting(t *testing.T) {
 		split bool
 	}{
 		{"event-count", 501, 0, false},
-		{"body-bytes", 3, 400000, false},
+		{"body-bytes", 3, 800000, false},
 		{"receiver-split", 5, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
 			accepted, rejected := 0, 0
+			acceptedRequests := 0
 			e := testDropHTTP(t, func(w http.ResponseWriter, r *http.Request) {
 				body, err := io.ReadAll(r.Body)
 				if err != nil {
@@ -433,7 +500,7 @@ func TestDropHTTPBatchLimitsAnd413Splitting(t *testing.T) {
 				if err := json.Unmarshal(body, &batch); err != nil {
 					t.Error(err)
 				}
-				if batch.Version != 1 || len(batch.Events) == 0 || len(batch.Events) > 500 || len(body) > 1<<20 {
+				if batch.Version != 1 || len(batch.Events) == 0 || len(batch.Events) > 500 || len(body) > 2<<20 {
 					t.Errorf("invalid batch: events=%d bytes=%d version=%d", len(batch.Events), len(body), batch.Version)
 				}
 				mu.Lock()
@@ -443,6 +510,7 @@ func TestDropHTTPBatchLimitsAnd413Splitting(t *testing.T) {
 					w.WriteHeader(http.StatusRequestEntityTooLarge)
 				} else {
 					accepted += len(batch.Events)
+					acceptedRequests++
 					w.WriteHeader(http.StatusNoContent)
 				}
 			})
@@ -456,6 +524,9 @@ func TestDropHTTPBatchLimitsAnd413Splitting(t *testing.T) {
 			defer mu.Unlock()
 			if accepted != tc.count || (tc.split && rejected == 0) {
 				t.Fatalf("batch splitting lost events: accepted=%d rejected=%d", accepted, rejected)
+			}
+			if !tc.split && acceptedRequests != 2 {
+				t.Fatalf("expected exactly two requests at API limits, got %d", acceptedRequests)
 			}
 		})
 	}
@@ -488,7 +559,7 @@ func TestDropHTTPPermanentErrorsAndRedirects(t *testing.T) {
 	}
 }
 
-func TestDropHTTPQueueOverflowAndShutdownDoNotBlockLocalLogging(t *testing.T) {
+func TestDropHTTPOutageAndShutdownDoNotBlockLocalLogging(t *testing.T) {
 	started := make(chan struct{})
 	e := testDropHTTP(t, func(w http.ResponseWriter, r *http.Request) {
 		if _, err := io.Copy(io.Discard, r.Body); err != nil {
@@ -512,23 +583,23 @@ func TestDropHTTPQueueOverflowAndShutdownDoNotBlockLocalLogging(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("HTTP worker did not start")
 	}
-	events := make([][]byte, dropHTTPQueueLimit+1)
+	events := make([][]byte, 4097)
 	for i := range events {
 		events[i] = []byte(`{}`)
 	}
 	e.enqueue(events)
 	e.enqueue([][]byte{[]byte(strings.Repeat("x", dropHTTPBodyLimit))})
-	if err := e.status(); err == nil || !strings.Contains(err.Error(), "discarded_events=4") {
-		t.Fatalf("queue overflow or oversized event was hidden: %v", err)
+	if err := e.status(); err == nil || !strings.Contains(err.Error(), "discarded_events=1") {
+		t.Fatalf("oversized event was hidden: %v", err)
 	}
 	pollService, _, _, _, _ := testService(t)
 	pollService.dropHTTP = e
-	if err := pollService.Poll(); err == nil || !strings.Contains(err.Error(), "discarded_events=4") {
+	if err := pollService.Poll(); err == nil || !strings.Contains(err.Error(), "discarded_events=1") {
 		t.Fatalf("HTTP errors were not surfaced through service polling: %v", err)
 	}
 	m.drops = []Drop{{Direction: 1}}
 	if err := s.logDrops(&observed{meter: m}); err != nil {
-		t.Fatalf("HTTP queue overflow blocked local logging: %v", err)
+		t.Fatalf("HTTP outage blocked local logging: %v", err)
 	}
 	local, err := os.ReadFile(path)
 	if err != nil || strings.Count(string(local), ": DROP IF=") != 3 {
@@ -536,7 +607,7 @@ func TestDropHTTPQueueOverflowAndShutdownDoNotBlockLocalLogging(t *testing.T) {
 	}
 	start := time.Now()
 	err = e.close(time.Now().Add(100 * time.Millisecond))
-	if err == nil || !strings.Contains(err.Error(), "pending_events=4096") {
+	if err == nil || !strings.Contains(err.Error(), "pending_events=4100") {
 		t.Fatalf("shutdown discarded queued events silently: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
@@ -574,18 +645,199 @@ func TestDropHTTPTokenAndDisabledExporter(t *testing.T) {
 	}
 }
 
-func TestDropHTTPQueueByteLimit(t *testing.T) {
+func TestDropHTTPQueueHasNoMemoryCap(t *testing.T) {
 	e := &dropHTTPExporter{wake: make(chan struct{}, 1)}
 	events := make([][]byte, 30)
 	for i := range events {
 		events[i] = []byte(`{"padding":"` + strings.Repeat("x", 200000) + `"}`)
 	}
 	e.enqueue(events)
-	if len(e.pending) != 20 || e.bytes > 4<<20 || e.lost != 10 {
-		t.Fatalf("queue byte limit not enforced: pending=%d bytes=%d lost=%d", len(e.pending), e.bytes, e.lost)
+	if len(e.pending) != 30 || e.lost != 0 {
+		t.Fatalf("events discarded by old byte cap: pending=%d lost=%d", len(e.pending), e.lost)
 	}
-	if err := e.status(); err == nil || !strings.Contains(err.Error(), "queue full") {
-		t.Fatalf("queue byte overflow was hidden: %v", err)
+	if err := e.status(); err != nil {
+		t.Fatalf("uncapped queue reported loss: %v", err)
+	}
+}
+
+func TestDropHTTPHourlyOccurrences(t *testing.T) {
+	start := time.Now()
+	e := &dropHTTPExporter{
+		wake: make(chan struct{}, 1), known: make(map[dropPattern]struct{}),
+		nextFlush: start.Add(time.Hour),
+	}
+	iface := Interface{Name: "veth_app"}
+	drop := Drop{Key: Key{Family: 4, Protocol: 6, SourcePort: 1234, DestinationPort: 443},
+		Direction: 1, TCPFlags: 2, Octets: 60}
+	details, err := describeDrop(&firewall.Policy{}, drop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.record("host", iface, drop, start, details)
+	first, _ := e.batch(500)
+	if len(first) != 1 {
+		t.Fatal("first occurrence was not queued immediately")
+	}
+	e.complete(first, nil)
+	drop.SourcePort++
+	drop.Octets++
+	e.record("host", iface, drop, start.Add(time.Minute), details)
+	e.record("host", iface, drop, start.Add(2*time.Minute), details)
+	if len(e.pending) != 0 || len(e.buffered) != 2 || len(e.known) != 1 {
+		t.Fatalf("repeats were not buffered by pattern: pending=%d buffered=%d known=%d", len(e.pending), len(e.buffered), len(e.known))
+	}
+	e.flushDueLocked(start.Add(time.Hour - time.Nanosecond))
+	if len(e.pending) != 0 {
+		t.Fatal("hour flushed early")
+	}
+	e.flushDueLocked(start.Add(time.Hour))
+	hourOne, _ := e.batch(500)
+	if len(hourOne) != 2 || len(e.buffered) != 0 || len(e.known) != 1 {
+		t.Fatal("hour flush did not clear occurrences while retaining known patterns")
+	}
+	ids := make(map[string]bool)
+	for i, raw := range append(first, hourOne...) {
+		var event dropEvent
+		if err := json.Unmarshal(raw, &event); err != nil {
+			t.Fatal(err)
+		}
+		if ids[event.EventID] || event.Timestamp != start.Add(time.Duration(i)*time.Minute).UTC().Format(time.RFC3339Nano) {
+			t.Fatalf("occurrence lost original timestamp or unique UUID: %s", raw)
+		}
+		ids[event.EventID] = true
+	}
+	e.record("host", iface, drop, start.Add(time.Hour+time.Minute), details)
+	e.flushDueLocked(start.Add(2 * time.Hour))
+	// Keep hour one queued to simulate a failed upload.
+	if retry, _ := e.batch(500); !reflect.DeepEqual(retry, hourOne) {
+		t.Fatal("new hour changed the retry batch or mixed hourly windows")
+	}
+	e.complete(hourOne, nil)
+	hourTwo, _ := e.batch(500)
+	if len(hourTwo) != 1 {
+		t.Fatalf("second hour included historical counts: %d events", len(hourTwo))
+	}
+	e.complete(hourTwo, nil)
+	e.flushDueLocked(start.Add(3 * time.Hour))
+	if len(e.pending) != 0 {
+		t.Fatal("empty hour replayed previous occurrences")
+	}
+	restarted := &dropHTTPExporter{
+		wake: make(chan struct{}, 1), known: make(map[dropPattern]struct{}),
+		nextFlush: time.Now().Add(time.Hour),
+	}
+	restarted.record("host", iface, drop, start, details)
+	if len(restarted.pending) != 1 {
+		t.Fatal("restart did not relearn first occurrence")
+	}
+}
+
+func TestDropHTTPPatternIdentity(t *testing.T) {
+	base := Drop{Key: Key{Family: 4, Protocol: 6, SourcePort: 1234, DestinationPort: 443},
+		TCPFlags: 2, Generation: 1}
+	details := dropDetails{action: "DROP", direction: "ingress", rule: "deny", reason: "rule-deny"}
+	iface := Interface{Name: "veth_app"}
+	pattern := patternForDrop(iface, base, details)
+	for _, change := range []func(*Drop){
+		func(d *Drop) { d.SourcePort++ },
+		func(d *Drop) { d.Octets++ },
+		func(d *Drop) { d.Time++ },
+		func(d *Drop) { d.TOS++ },
+	} {
+		drop := base
+		change(&drop)
+		if patternForDrop(iface, drop, details) != pattern {
+			t.Fatal("per-occurrence fields changed pattern identity")
+		}
+	}
+	for _, change := range []func(*Drop, *Interface, *dropDetails){
+		func(d *Drop, _ *Interface, _ *dropDetails) { d.Source[0]++ },
+		func(d *Drop, _ *Interface, _ *dropDetails) { d.Destination[0]++ },
+		func(d *Drop, _ *Interface, _ *dropDetails) { d.DestinationPort++ },
+		func(d *Drop, _ *Interface, _ *dropDetails) { d.Protocol++ },
+		func(d *Drop, _ *Interface, _ *dropDetails) { d.Family = 6 },
+		func(d *Drop, _ *Interface, _ *dropDetails) { d.TCPFlags++ },
+		func(d *Drop, _ *Interface, _ *dropDetails) { d.Generation++ },
+		func(_ *Drop, i *Interface, _ *dropDetails) { i.Name += "_other" },
+		func(_ *Drop, _ *Interface, d *dropDetails) { d.action = "WOULD_DROP" },
+		func(_ *Drop, _ *Interface, d *dropDetails) { d.direction = "egress" },
+		func(_ *Drop, _ *Interface, d *dropDetails) { d.rule = "other" },
+		func(_ *Drop, _ *Interface, d *dropDetails) { d.reason = "default-deny" },
+	} {
+		drop, iface, details := base, iface, details
+		change(&drop, &iface, &details)
+		if patternForDrop(iface, drop, details) == pattern {
+			t.Fatal("distinct drop pattern was treated as known")
+		}
+	}
+}
+
+func TestDropHTTPWorkerFlushesHourAndPartialShutdown(t *testing.T) {
+	requests := make(chan []dropEvent, 3)
+	e := testDropHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+		var envelope struct {
+			Events []dropEvent `json:"events"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&envelope); err != nil {
+			t.Error(err)
+		}
+		requests <- envelope.Events
+		w.WriteHeader(http.StatusNoContent)
+	})
+	receive := func() dropEvent {
+		t.Helper()
+		select {
+		case events := <-requests:
+			if len(events) != 1 {
+				t.Fatalf("expected one occurrence, got %d", len(events))
+			}
+			return events[0]
+		case <-time.After(time.Second):
+			t.Fatal("missing drop upload")
+			return dropEvent{}
+		}
+	}
+	start := time.Now()
+	drop := Drop{Key: Key{Family: 4, Protocol: 6}, Direction: 1, TCPFlags: 2}
+	details, err := describeDrop(&firewall.Policy{}, drop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.record("host", Interface{Name: "veth_app"}, drop, start, details)
+	first := receive()
+	waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool { return pending == 0 })
+	e.record("host", Interface{Name: "veth_app"}, drop, start.Add(time.Minute), details)
+	e.mu.Lock()
+	pending, buffered := len(e.pending), len(e.buffered)
+	e.nextFlush = time.Now().Add(-time.Nanosecond)
+	e.mu.Unlock()
+	if pending != 0 || buffered != 1 {
+		t.Fatal("known occurrence was not buffered")
+	}
+	e.notify()
+	second := receive()
+	if second.EventID == first.EventID || second.Timestamp != start.Add(time.Minute).UTC().Format(time.RFC3339Nano) {
+		t.Fatal("hourly worker changed occurrence identity or timestamp")
+	}
+	waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool { return pending == 0 })
+	e.record("host", Interface{Name: "veth_app"}, drop, start.Add(2*time.Minute), details)
+	if err := e.close(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	third := receive()
+	if third.EventID == second.EventID || third.Timestamp != start.Add(2*time.Minute).UTC().Format(time.RFC3339Nano) {
+		t.Fatal("shutdown did not deliver the partial hour unchanged")
+	}
+}
+
+func TestDropHTTPExactBodyLimit(t *testing.T) {
+	e := &dropHTTPExporter{wake: make(chan struct{}, 1)}
+	size := (2 << 20) - len(dropHTTPPrefix) - len(dropHTTPSuffix)
+	event := []byte(`{"padding":"` + strings.Repeat("x", size-len(`{"padding":""}`)) + `"}`)
+	e.enqueue([][]byte{event, append(append([]byte(nil), event...), ' ')})
+	batch, _ := e.batch(500)
+	if len(batch) != 1 || len(dropHTTPPrefix)+len(batch[0])+len(dropHTTPSuffix) != 2<<20 || e.lost != 1 {
+		t.Fatalf("2 MiB boundary not enforced exactly: events=%d lost=%d", len(batch), e.lost)
 	}
 }
 

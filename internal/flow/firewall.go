@@ -242,7 +242,7 @@ func (s *Service) logDrops(o *observed) error {
 		return fmt.Errorf("meter %s has no firewall drop reader", o.iface.Name)
 	}
 	drops, readErr := m.ReadDrops()
-	var events [][]byte
+	var events []encodedDrop
 	for i, drop := range drops {
 		policy := o.firewall
 		if policy == nil {
@@ -261,16 +261,14 @@ func (s *Service) logDrops(o *observed) error {
 			break
 		}
 		if s.dropHTTP != nil {
-			event, err := encodeDropEvent(s.logHost, o.iface, drop, timestamp, details)
-			if err != nil {
-				s.dropHTTP.recordLoss(1, fmt.Errorf("encode HTTP firewall drop: %w", err))
-			} else {
+			event, err := s.dropHTTP.encode(s.logHost, o.iface, drop, timestamp, details)
+			if err == nil {
 				events = append(events, event)
 			}
 		}
 	}
 	if len(events) > 0 {
-		s.dropHTTP.enqueue(events)
+		s.dropHTTP.recordEvents(events)
 	}
 	return readErr
 }
