@@ -290,6 +290,8 @@ func run(log *slog.Logger) (runErr error) {
 	}
 	log.Info("Docker settings", "config", *dockerPath, "endpoint", dockerSettings.Endpoint,
 		"control_container_start_order", dockerSettings.ControlContainerStartOrder,
+		"restart_stopped_containers", dockerSettings.RestartStoppedContainers,
+		"restart_grace_period", dockerSettings.RestartGracePeriod, "maintenance_hold", defaultDockerMaintenance,
 		"start_order", dockerSettings.order, "dry_run", *dryRun)
 	links := nativeLinks{}
 	r := reconciler{docker: docker, links: links, mode: *mode, dryRun: *dryRun, disableRenaming: !settings.Renaming.Enabled}
@@ -334,6 +336,7 @@ func run(log *slog.Logger) (runErr error) {
 	}
 	changes := make(chan struct{}, 1)
 	starter := containerStarter{statePath: defaultDockerStartupState}
+	recovery := containerRecovery{maintenancePath: defaultDockerMaintenance}
 	if dockerSettings.ControlContainerStartOrder {
 		systemctl, err := exec.LookPath("systemctl")
 		if err != nil {
@@ -386,13 +389,25 @@ func run(log *slog.Logger) (runErr error) {
 	}
 	var previousError error
 	var previousStartupError error
+	var previousRecoveryError error
 	scan := func() {
+		var startupErr error
 		if dockerSettings.ControlContainerStartOrder {
 			err := starter.run(ctx, docker, dockerSettings, *dryRun, log)
+			startupErr = err
 			if err != nil && (previousStartupError == nil || err.Error() != previousStartupError.Error()) {
 				log.Error("container startup sequence failed; later starts skipped and daemon will retry", "error", err)
 			}
 			previousStartupError = err
+		}
+		if startupErr == nil {
+			err := recovery.run(ctx, docker, dockerSettings, time.Now(), *dryRun, log)
+			if err != nil && (previousRecoveryError == nil || err.Error() != previousRecoveryError.Error()) {
+				log.Error("container recovery deferred; daemon will retry", "error", err)
+			}
+			previousRecoveryError = err
+		} else {
+			recovery.stopped = nil
 		}
 		previousError = logScanError(log, reconcile(), previousError)
 	}

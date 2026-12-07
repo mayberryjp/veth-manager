@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -20,13 +21,17 @@ type dockerConfig struct {
 	ControlContainerStartOrder bool   `yaml:"control_container_start_order"`
 	Endpoint                   string `yaml:"endpoint"`
 	StartOrder                 string `yaml:"start_order"`
+	RestartStoppedContainers   bool   `yaml:"restart_stopped_containers"`
+	RestartGracePeriod         string `yaml:"restart_grace_period"`
 	order                      []string
+	restartGrace               time.Duration
 }
 
 var dockerContainerName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 
 func loadDockerConfig(path string, explicit bool) (dockerConfig, error) {
-	c := dockerConfig{Endpoint: "/var/run/docker.sock"}
+	c := dockerConfig{Endpoint: "/var/run/docker.sock", RestartStoppedContainers: true,
+		RestartGracePeriod: "60m", restartGrace: time.Hour}
 	if ext := filepath.Ext(path); ext != ".yaml" && ext != ".yml" {
 		return c, fmt.Errorf("Docker configuration must be a .yaml or .yml file")
 	}
@@ -56,11 +61,12 @@ func loadDockerConfig(path string, explicit bool) (dockerConfig, error) {
 	for i := 0; i < len(root.Content); i += 2 {
 		key, value := root.Content[i], root.Content[i+1]
 		if key.Kind != yaml.ScalarNode || key.Tag != "!!str" ||
-			(key.Value != "endpoint" && key.Value != "start_order" && key.Value != "control_container_start_order") {
+			(key.Value != "endpoint" && key.Value != "start_order" && key.Value != "control_container_start_order" &&
+				key.Value != "restart_stopped_containers" && key.Value != "restart_grace_period") {
 			return c, fmt.Errorf("unknown Docker configuration field %q", key.Value)
 		}
 		tag, kind := "!!str", "string"
-		if key.Value == "control_container_start_order" {
+		if key.Value == "control_container_start_order" || key.Value == "restart_stopped_containers" {
 			tag, kind = "!!bool", "boolean"
 		}
 		if value.Kind != yaml.ScalarNode || value.Tag != tag {
@@ -72,6 +78,10 @@ func loadDockerConfig(path string, explicit bool) (dockerConfig, error) {
 	}
 	if _, _, err := parseDockerEndpoint(c.Endpoint); err != nil {
 		return c, err
+	}
+	c.restartGrace, err = time.ParseDuration(c.RestartGracePeriod)
+	if err != nil || c.restartGrace <= 0 {
+		return c, fmt.Errorf("Docker restart_grace_period must be a positive duration, for example 60m")
 	}
 	c.order = strings.Fields(c.StartOrder)
 	seen := make(map[string]bool)

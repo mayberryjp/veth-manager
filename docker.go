@@ -34,6 +34,7 @@ type container struct {
 		Dead       bool
 		Status     string
 		Pid        int
+		FinishedAt string
 	}
 	HostConfig struct {
 		NetworkMode string

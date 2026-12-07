@@ -142,6 +142,9 @@ func (s *containerStarter) run(ctx context.Context, docker dockerStartupAPI, set
 	if !settings.ControlContainerStartOrder {
 		return nil
 	}
+	if err := checkDockerMaintenance(filepath.Join(filepath.Dir(s.statePath), "docker-maintenance")); err != nil {
+		return err
+	}
 	id, err := s.invocation(ctx)
 	if err != nil {
 		return err
@@ -203,6 +206,10 @@ func (s *containerStarter) run(ctx context.Context, docker dockerStartupAPI, set
 				if dryRun {
 					log.Info("would start container", "container", target.Name, "container_id", target.ID)
 				} else {
+					if err := checkDockerMaintenance(filepath.Join(filepath.Dir(s.statePath), "docker-maintenance")); err != nil {
+						return err
+					}
+					log.Info("starting container", "container", target.Name, "container_id", target.ID, "reason", "startup sequence")
 					if err := docker.start(ctx, target.ID); err != nil {
 						return fmt.Errorf("start_order container %q: %w", target.Name, err)
 					}

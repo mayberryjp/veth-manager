@@ -8,3 +8,11 @@ control_container_start_order: false
 # Use actual Docker container names; this order is retained when control is disabled.
 # start_order: "container1 container2 container3 *"
 start_order: ""
+
+# Recover exited containers selected by start_order (empty means none).
+# Independent of startup sequencing; exclude jobs with label veth-manager.restart=false.
+restart_stopped_containers: true
+restart_grace_period: 60m
+
+# Before upgrades, create /var/lib/veth-manager/docker-maintenance.
+# Remove it after the upgrade to permit starts again. No automatic expiry.

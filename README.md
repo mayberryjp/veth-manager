@@ -300,16 +300,19 @@ Investigate recurring DHCP teardown/name interactions rather than treating
 cleanup as a fix for their cause. A reboot normally clears nonpersistent stale
 veths but interrupts containers and does not prevent recurrence.
 
-## Docker connection and container startup order
+## Docker connection, startup order and stopped-container recovery
 
 The daemon reads `/etc/veth-manager/docker.yaml` by default. Use
 `--docker-config=/path/to/docker.yaml` to select another file. The package
-installs this administrator-preserved file with startup management disabled:
+installs this administrator-preserved file with startup sequencing disabled
+and an empty container selection (so recovery starts nothing):
 
 ```yaml
 endpoint: "unix:///var/run/docker.sock"
 control_container_start_order: false
 start_order: ""
+restart_stopped_containers: true
+restart_grace_period: 60m
 ```
 
 To sequence container startup once per Docker daemon startup:
@@ -322,8 +325,8 @@ start_order: "container1 container2 container3 *"
 
 `control_container_start_order` defaults to `false` and gates only container
 startup sequencing, not Docker access for interface reconciliation or
-cleanup. Set it to `false` to disable management while preserving `start_order`;
-an omitted flag also disables management even when an order is configured.
+cleanup or continuous recovery. Set it to `false` to disable sequencing while
+preserving `start_order`; an omitted flag also disables sequencing.
 An empty order starts nothing regardless of the flag.
 An enabled empty sequence is also recorded as complete; adding names later
 affects the next Docker invocation, not the current one.
@@ -357,15 +360,13 @@ than replaced by a newly created container with the same name.
 
 Progress and the completed invocation ID are atomically saved in
 `/var/lib/veth-manager/docker-startup.json`. Once complete, there are **no further
-container starts for that Docker invocation**, even if a container crashes,
+starts from the startup sequencer for that Docker invocation**, even if a container crashes,
 Compose replaces it, the order changes, or veth-manager restarts. Renaming,
 cleanup and monitoring continue normally. Only a new Docker service invocation
 allows another startup sequence. `--dry-run` reads existing state and logs
 pending starts without writing state or starting containers.
 
-**Change from v0.1.3:** this is startup-only sequencing, not continuous crash
-recovery. Image upgrades and intentional stops after the startup sequence are
-left to Compose or your updater; slow image downloads need no special pause.
+Startup sequencing is separate from the continuous recovery described below.
 On the first enabled run, if no state file exists, the current active Docker
 invocation is treated as unprocessed and runs one initial sequence. Retain the
 state file across manager restarts and package upgrades. The packaged service
@@ -388,7 +389,7 @@ back. This is ordering of
 start requests for stopped containers, not dependency enforcement or a
 guarantee that earlier containers remain running.
 
-An absent default configuration disables startup management and preserves the
+An absent default configuration selects no containers and preserves the
 existing socket default. An explicitly selected missing file or invalid file
 fails startup. Configuration is YAML only: unknown/duplicate keys, invalid
 types, aliases, multiple documents, duplicate names and multiple wildcards are
@@ -397,6 +398,77 @@ without starting containers when control is enabled.
 `control_container_start_order: true` cannot be used with `--once`, which
 remains a read-only container lifecycle command. A saved order with control
 disabled does not prevent `--once`.
+
+### Automatic recovery and upgrade maintenance
+
+`restart_stopped_containers` defaults to `true`, independently of
+`control_container_start_order`. It recovers existing **exited** containers
+selected by `start_order`, including `*` expansion, in the configured order.
+An empty order selects nothing. Missing configured names or inventory errors
+defer recovery rather than guessing which containers to start.
+Set `restart_stopped_containers: false` to disable recovery; disable both
+flags to prevent all container starts.
+
+**Behavior change:** an existing nonempty `start_order` now enables continuous
+recovery unless `restart_stopped_containers: false` is explicitly configured,
+even when startup sequencing is disabled.
+
+`restart_grace_period` defaults to `60m` and must be a positive Go duration
+(for example `90m` or `2h`). Each selected exited container must be observed
+for at least that duration before recovery attempts a start. Running, paused,
+restarting, dead, removing and never-started (`created`) containers are not
+recovery targets. A new container ID, rename, observed running state, or changed
+stop timestamp resets the grace period. Manager restarts conservatively begin
+a fresh observation period rather than immediately starting old stopped
+containers. Recovery works without systemd startup sequencing and is disabled
+entirely by `--once`.
+
+Exclude jobs and intentionally retired containers from recovery with this
+Docker Compose label:
+
+```yaml
+labels:
+  veth-manager.restart: "false"
+```
+
+This label affects recovery only, not explicit startup sequencing. Avoid
+selecting jobs with `start_order`, particularly when using `*`.
+
+**Before stopping containers for an upgrade, establish a maintenance hold:**
+
+```bash
+sudo install -d -m 0700 /var/lib/veth-manager; sudo touch /var/lib/veth-manager/docker-maintenance
+```
+
+The presence of `/var/lib/veth-manager/docker-maintenance` blocks **both**
+startup sequencing and recovery, without pausing interface reconciliation,
+cleanup or monitoring. It survives manager/Docker restarts and package upgrades,
+has no automatic expiry, and is checked before each start request.
+Failure to check the hold also prevents starts. A request already in flight
+cannot be recalled: establish the hold before stopping any containers.
+
+After the upgrade is complete and the intended containers are running, release
+the hold (no manager restart required):
+
+```bash
+sudo rm /var/lib/veth-manager/docker-maintenance
+```
+
+Prefer pulling images while old containers are still running, then stop/recreate
+under the hold. Docker's public API does not expose a portable active-pull list;
+image `pull` events are not reliable download-start notifications. **The grace
+period alone cannot protect an arbitrarily slow download or intentional stop.**
+Recovery never pulls images, recreates containers, or runs Compose.
+
+Recovery re-inspects container identity, stop timestamp and state immediately
+before starting. Failed starts are logged and retried with exponential backoff
+from 30 seconds up to 30 minutes; other selected containers can still recover.
+Startup-sequence failures defer recovery for that scan to preserve sequencing.
+Start attempts, successes, failures and grace-period deferrals include container
+names/IDs in the service log; repeated unchanged deferrals are suppressed.
+`--dry-run` logs eligible recovery starts without starting containers. Docker
+offers no atomic inspect-and-start operation, so external lifecycle managers
+must cooperate with the maintenance hold to avoid races.
 
 `endpoint` accepts an absolute Unix socket path, `unix:///path/to/docker.sock`,
 or `tcp://127.0.0.1:2375` (also DNS and bracketed IPv6 with an explicit port).

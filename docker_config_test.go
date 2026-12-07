@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestDockerConfigOrderAndValidation(t *testing.T) {
@@ -16,6 +17,14 @@ func TestDockerConfigOrderAndValidation(t *testing.T) {
 		{"ordered", "control_container_start_order: true\nendpoint: tcp://127.0.0.1:2375\nstart_order: container1 container2 container3 *\n", false},
 		{"disabled with order", "control_container_start_order: false\nstart_order: 'a b *'\n", false},
 		{"omitted with order", "start_order: 'a b *'\n", false},
+		{"recovery disabled", "restart_stopped_containers: false\nrestart_grace_period: 2h\n", false},
+		{"quoted recovery", "restart_stopped_containers: 'true'\n", true},
+		{"null recovery", "restart_stopped_containers: null\n", true},
+		{"duplicate recovery", "restart_stopped_containers: true\nrestart_stopped_containers: false\n", true},
+		{"numeric grace", "restart_grace_period: 60\n", true},
+		{"invalid grace", "restart_grace_period: tomorrow\n", true},
+		{"zero grace", "restart_grace_period: 0s\n", true},
+		{"negative grace", "restart_grace_period: -1m\n", true},
 		{"quoted control", "control_container_start_order: 'true'\n", true},
 		{"null control", "control_container_start_order: null\n", true},
 		{"numeric control", "control_container_start_order: 1\n", true},
@@ -56,6 +65,12 @@ func TestDockerConfigOrderAndValidation(t *testing.T) {
 			if tc.name == "disabled" && len(c.order) != 0 {
 				t.Fatal("empty order enabled startup")
 			}
+			if tc.name == "disabled" && (!c.RestartStoppedContainers || c.restartGrace != time.Hour) {
+				t.Fatalf("unexpected recovery defaults: %+v", c)
+			}
+			if tc.name == "recovery disabled" && (c.RestartStoppedContainers || c.restartGrace != 2*time.Hour) {
+				t.Fatalf("unexpected recovery settings: %+v", c)
+			}
 			if (tc.name == "disabled with order" || tc.name == "omitted with order") &&
 				!reflect.DeepEqual(c.order, []string{"a", "b", "*"}) {
 				t.Fatalf("disabled control lost saved order: %+v", c)
@@ -67,7 +82,8 @@ func TestDockerConfigOrderAndValidation(t *testing.T) {
 func TestDockerMissingConfiguration(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "docker.yaml")
 	c, err := loadDockerConfig(path, false)
-	if err != nil || c.ControlContainerStartOrder || len(c.order) != 0 || c.Endpoint != "/var/run/docker.sock" {
+	if err != nil || c.ControlContainerStartOrder || len(c.order) != 0 || c.Endpoint != "/var/run/docker.sock" ||
+		!c.RestartStoppedContainers || c.restartGrace != time.Hour {
 		t.Fatalf("missing default: %+v %v", c, err)
 	}
 	if _, err := loadDockerConfig(path, true); err == nil {
