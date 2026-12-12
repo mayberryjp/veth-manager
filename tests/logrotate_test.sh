@@ -2,9 +2,11 @@
 set -euo pipefail
 
 tmp=$(mktemp -d)
-trap 'rm -f -- "$tmp"/firewall-drops.log* "$tmp/config" "$tmp/state"; rmdir -- "$tmp"' EXIT
+trap 'rm -f -- "$tmp"/firewall-drops.log* "$tmp"/legacy-firewall-drops.log* "$tmp/config" "$tmp/state"; rmdir -- "$tmp"' EXIT
 log="$tmp/firewall-drops.log"
+legacy="$tmp/legacy-firewall-drops.log"
 sed -e "s|/var/log/veth-manager/firewall-drops.log|$log|" \
+    -e "s|/var/log/veth-renamer/firewall-drops.log|$legacy|" \
     -e '/^[[:space:]]*su root root$/d' deploy/veth-manager.logrotate > "$tmp/config"
 chmod 0600 "$tmp/config"
 
@@ -39,4 +41,16 @@ exec 3>&-
 [[ "$(gzip -cd "$log.1.gz")" == 'record 8' ]]
 [[ "$(gzip -cd "$log.7.gz")" == 'record 2' ]]
 [[ ! -e "$log.8.gz" ]]
+
+# A legacy log left behind after migration must also rotate.
+exec 4>>"$legacy"
+printf 'legacy record\n' >&4
+truncate -s 10485761 "$legacy"
+logrotate --state "$tmp/state" "$tmp/config"
+[[ ! -s "$legacy" && -f "$legacy.1.gz" ]]
+gzip -t "$legacy.1.gz"
+[[ "$(gzip -cd "$legacy.1.gz" | sed -n '1p')" == 'legacy record' ]]
+printf 'legacy after rotation\n' >&4
+exec 4>&-
+[[ "$(cat "$legacy")" == 'legacy after rotation' ]]
 printf 'Validated firewall log rotation and retention\n'

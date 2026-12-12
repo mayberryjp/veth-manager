@@ -323,6 +323,42 @@ func TestLogEndpointsDeduplicatesMonitored(t *testing.T) {
 	assertEndpointLogs(t, &output, []mapping{record})
 }
 
+func TestLogCleanupScan(t *testing.T) {
+	var output bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&output, nil))
+	for i := 0; i < 288; i++ {
+		logCleanupScan(log, cleanupResult{}, false)
+	}
+	if output.Len() != 0 {
+		t.Fatalf("idle cleanup scans logged: %s", output.String())
+	}
+	for _, result := range []cleanupResult{
+		{Candidates: 1},
+		{Eligible: 1},
+		{Deleted: []dhcpPair{{}}},
+		{Planned: []dhcpPair{{}}},
+	} {
+		for _, dryRun := range []bool{false, true} {
+			logCleanupScan(log, result, dryRun)
+			var record struct {
+				Message    string `json:"msg"`
+				Candidates int    `json:"candidates"`
+				Eligible   int    `json:"eligible"`
+				Deleted    int    `json:"deleted"`
+				DryRun     bool   `json:"dry_run"`
+			}
+			if err := json.Unmarshal(output.Bytes(), &record); err != nil {
+				t.Fatal(err)
+			}
+			if record.Message != "orphan DHCP cleanup scan" || record.Candidates != result.Candidates ||
+				record.Eligible != result.Eligible || record.Deleted != len(result.Deleted) || record.DryRun != dryRun {
+				t.Fatalf("incorrect cleanup scan log: %+v", record)
+			}
+			output.Reset()
+		}
+	}
+}
+
 func assertEndpointLogs(t *testing.T, output *bytes.Buffer, want []mapping) {
 	t.Helper()
 	decoder := json.NewDecoder(output)

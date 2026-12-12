@@ -1208,8 +1208,9 @@ enforcement or disables local logging.
 ### Local drop log rotation
 
 Debian packages install `/etc/logrotate.d/veth-manager` and depend on `logrotate`.
-The default `/var/log/veth-manager/firewall-drops.log` rotates daily or when it
-exceeds 10 MiB at a logrotate check, retaining 7 compressed archives. Missing or
+The default `/var/log/veth-manager/firewall-drops.log` and the legacy
+`/var/log/veth-renamer/firewall-drops.log` each rotate daily or when they
+exceed 10 MiB at a logrotate check, retaining 7 compressed archives each. Missing or
 empty logs are skipped. `copytruncate` keeps the daemon writing without a restart,
 but records written between copying and truncating can be lost. The size trigger
 is not a strict cap: logs can exceed 10 MiB between checks, and daily rotation is
@@ -1226,6 +1227,22 @@ sudo logrotate --debug /etc/logrotate.d/veth-manager
 If `drop_log` uses a custom path, update the logrotate entry to match. Rotation
 does not change `--propose-rules`: it reads only the selected active log, not
 archives, so its available history shrinks after rotation.
+
+After upgrading, check `/etc/logrotate.d/veth-manager` includes both paths:
+Debian may preserve a locally modified rule and install the new one as
+`/etc/logrotate.d/veth-manager.dpkg-dist`. To rotate oversized logs immediately:
+
+```bash
+sudo logrotate --verbose /etc/logrotate.d/veth-manager
+```
+
+Journald storage is separate and shared by all host services; this package does
+not change its host-wide retention. Inspect it with
+`sudo journalctl --disk-usage`. If you choose to discard older journal history,
+`sudo journalctl --rotate --vacuum-size=512M` rotates active files and removes
+the oldest archived files toward a 512 MiB target. This affects **all services**,
+not just veth-manager, and does not set a permanent limit. Configure
+`SystemMaxUse` in a `journald.conf.d` drop-in for a persistent host-wide limit.
 
 Install the four supplied firewall examples from `/usr/share/doc/veth-manager/`
 (or `deploy/` for source installs): `firewall.example.yaml` as
@@ -1572,6 +1589,9 @@ Do not enable `PrivateNetwork`: that would hide the host interfaces.
 - Logs errors as JSON to stderr/journald. Failed endpoints remain visible in
   the mapping snapshot and are retried on later scans. `--once` exits nonzero
   for any discovery, validation, rename, verification, or output error.
+- Empty successful orphan DHCP cleanup scans do not emit log messages.
+  Scans with candidates or actions still emit summaries; individual deletions,
+  dry-run plans, and failures remain logged.
 - Logs an identical scan failure only once, without duplicate reconciliation
   and retry messages. A changed failure or a failure recurring after a
   successful scan is logged again. Retries and snapshot updates continue

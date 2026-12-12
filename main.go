@@ -84,6 +84,14 @@ func logScanError(log *slog.Logger, err, previous error) error {
 	return err
 }
 
+func logCleanupScan(log *slog.Logger, result cleanupResult, dryRun bool) {
+	if result.Candidates == 0 && result.Eligible == 0 && len(result.Deleted) == 0 && len(result.Planned) == 0 {
+		return
+	}
+	log.Info("orphan DHCP cleanup scan", "candidates", result.Candidates,
+		"eligible", result.Eligible, "deleted", len(result.Deleted), "dry_run", dryRun)
+}
+
 func monitoredInterfaces(mappings []mapping) []flow.Interface {
 	var interfaces []flow.Interface
 	for _, m := range mappings {
@@ -373,8 +381,7 @@ func run(log *slog.Logger) (runErr error) {
 				log.Info("would delete orphan DHCP veth pair", "interface", pair.BridgeEnd.Name,
 					"peer", pair.Peer.Name, "bridge", pair.BridgeEnd.Master, "network_id", pair.NetworkID)
 			}
-			log.Info("orphan DHCP cleanup scan", "candidates", result.Candidates,
-				"eligible", result.Eligible, "deleted", len(result.Deleted), "dry_run", *dryRun)
+			logCleanupScan(log, result, *dryRun)
 		}
 		previousCleanupError = err
 	}

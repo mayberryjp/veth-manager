@@ -1,4 +1,4 @@
-/var/log/veth-manager/firewall-drops.log {
+/var/log/veth-manager/firewall-drops.log /var/log/veth-renamer/firewall-drops.log {
     daily
     maxsize 10M
     rotate 7
