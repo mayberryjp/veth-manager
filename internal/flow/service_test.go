@@ -1,9 +1,14 @@
 package flow
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"strings"
 	"testing"
@@ -69,6 +74,70 @@ func allRecords(t *testing.T, out *datagrams) []map[uint16][]byte {
 		records = append(records, decoder.decode(t, b)...)
 	}
 	return records
+}
+
+func TestServiceAttachmentProgress(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failure=%t", fail), func(t *testing.T) {
+			s, _, _, _, _ := testService(t)
+			var output bytes.Buffer
+			s.log = slog.New(slog.NewJSONHandler(&output, nil))
+			iface := Interface{Index: 8, Name: "veth_new", Identity: "c2/n2"}
+			interfaces := []Interface{s.interfaces[7].iface, iface}
+			attachErr := errors.New("verifier rejected program")
+			s.attach = func(Interface, meterOptions) (meter, error) {
+				if !strings.Contains(output.String(), "attaching eBPF monitoring") {
+					t.Fatal("attachment began without a progress log")
+				}
+				if fail {
+					return nil, attachErr
+				}
+				return &fakeMeter{}, nil
+			}
+			err := s.Sync(interfaces)
+			if fail != errors.Is(err, attachErr) {
+				t.Fatalf("attachment error: %v", err)
+			}
+			want := "eBPF monitoring attached"
+			if fail {
+				want = "eBPF attachment failed"
+			}
+			decoder := json.NewDecoder(&output)
+			for _, message := range []string{"attaching eBPF monitoring", want} {
+				var record struct {
+					Message   string `json:"msg"`
+					Interface string `json:"interface"`
+					IfIndex   int    `json:"ifindex"`
+					Duration  *int64 `json:"duration_ms"`
+					Error     string `json:"error"`
+				}
+				if err := decoder.Decode(&record); err != nil {
+					t.Fatal(err)
+				}
+				if record.Message != message || record.Interface != iface.Name || record.IfIndex != iface.Index {
+					t.Fatalf("incorrect attachment log: %+v", record)
+				}
+				if message == want && (record.Duration == nil || *record.Duration < 0) {
+					t.Fatalf("missing attachment duration: %+v", record)
+				}
+				if fail && message == want && record.Error != attachErr.Error() {
+					t.Fatalf("missing attachment error: %+v", record)
+				}
+			}
+			var extra json.RawMessage
+			if err := decoder.Decode(&extra); err != io.EOF {
+				t.Fatalf("unexpected extra log: %s, error: %v", extra, err)
+			}
+			if !fail {
+				if err := s.Sync(interfaces); err != nil {
+					t.Fatal(err)
+				}
+				if output.Len() != 0 {
+					t.Fatalf("unchanged interfaces logged again: %s", output.String())
+				}
+			}
+		})
+	}
 }
 
 func TestServiceExpirationAndReclamation(t *testing.T) {

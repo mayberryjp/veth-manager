@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -231,7 +232,7 @@ func testKernelLiveVeth(t *testing.T, samplingRate uint32) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := New(context.Background(), config)
+	s, err := New(context.Background(), config, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -355,7 +356,7 @@ func TestKernelIPv6Collector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := New(context.Background(), c)
+	s, err := New(context.Background(), c, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -48,6 +48,9 @@ func (s *Service) EnableFirewall(p *firewall.Policy) error {
 	if s.dropLog != nil {
 		return fmt.Errorf("firewall is already configured")
 	}
+	if s.log != nil {
+		s.log.Info("validating eBPF firewall")
+	}
 	if err := validateFirewall(p); err != nil {
 		return err
 	}

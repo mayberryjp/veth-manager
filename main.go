@@ -268,7 +268,7 @@ func run(log *slog.Logger) (runErr error) {
 	var flowTicks <-chan time.Time
 	if *ipfixConfig != "" {
 		var err error
-		monitoring, err = flow.New(ctx, monitoringConfig)
+		monitoring, err = flow.New(ctx, monitoringConfig, log)
 		if err != nil {
 			return err
 		}

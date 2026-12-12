@@ -645,8 +645,19 @@ kernel exclusion cannot diverge from the export destination.
   kernel subsequently reports a larger PMTU. Otherwise restart to increase
   a previously reduced limit.
   Shutdown detaches capture first and uses a two-second overall flush budget,
-  not a timeout per flow. Unexported leftovers are explicit errors. Only error
-  logs are provided; no status API, status file, or periodic summaries exist.
+  not a timeout per flow. Unexported leftovers are explicit errors. Startup logs
+  identify eBPF validation and each interface attachment before it begins, then
+  report completion or failure with elapsed milliseconds. Unchanged interfaces
+  do not repeat these messages. No monitoring status API, status file, or periodic
+  summaries exist.
+
+Initial monitoring setup attaches interfaces sequentially. The startup
+`eBPF firewall enabled` message confirms configuration, not that every interface
+has been attached. Look for each `eBPF monitoring attached` completion and the
+mapping snapshot after the first synchronization. A long pause after
+`attaching eBPF monitoring` identifies the interface still being loaded.
+Programs are verified by the kernel for each new attachment; CIDR matching uses
+fixed-width masks to avoid expanding a byte-by-byte branch tree during verification.
 
 ### Metering limits
 

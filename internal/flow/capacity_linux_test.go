@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"log/slog"
 	"net"
 	"os/exec"
 	"strings"
@@ -28,7 +29,7 @@ func TestKernelConcurrentCapacityExport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := New(context.Background(), c)
+	s, err := New(context.Background(), c, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os/exec"
 	"testing"
 	"time"
@@ -369,6 +370,93 @@ func TestKernelFirewallLastRuleAtCapacity(t *testing.T) {
 	}
 	if err := m.UpdateFirewall(&firewall.Policy{Kernel: compiled}); err == nil {
 		t.Fatal("installed policy beyond per-veth kernel capacity")
+	}
+}
+
+func TestKernelFirewallVerificationComplexity(t *testing.T) {
+	for _, rate := range []uint32{1, 100} {
+		t.Run(fmt.Sprint(rate), func(t *testing.T) {
+			started := time.Now()
+			m := firewallTestMeter(t, nil, true, rate, 0)
+			t.Logf("firewall load: %s", time.Since(started))
+			for _, name := range []string{"meter", "meter_egress", "expire_states"} {
+				info, err := m.collection.Programs[name].Info()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if instructions, ok := info.VerifiedInstructions(); ok {
+					t.Logf("%s: verified instructions=%d", name, instructions)
+					if instructions > 100000 {
+						t.Errorf("%s exceeds verifier complexity budget: %d > 100000", name, instructions)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestKernelFirewallCIDRPrefixes(t *testing.T) {
+	m := firewallTestMeter(t, nil, false, 1, 0)
+	for _, addr := range []netip.Addr{
+		netip.MustParseAddr("10.165.90.195"),
+		netip.MustParseAddr("a123:4567:89ab:cdef:1234:5678:9abc:def1"),
+	} {
+		for _, source := range []bool{true, false} {
+			for bits := 0; bits <= addr.BitLen(); bits++ {
+				t.Run(fmt.Sprintf("%s/source=%t/%d", addr, source, bits), func(t *testing.T) {
+					prefix := netip.PrefixFrom(addr, bits).Masked()
+					rule := firewall.Rule{ID: "prefix", Direction: "both", Action: "allow",
+						Source: "*", Destination: "*", Protocol: "tcp"}
+					if source {
+						rule.Source = prefix.String()
+					} else {
+						rule.Destination = prefix.String()
+					}
+					compiled, err := firewall.Compile([]firewall.Rule{rule})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := m.UpdateFirewall(&firewall.Policy{Kernel: compiled}); err != nil {
+						t.Fatal(err)
+					}
+					packet := transportPacket(false, 6)
+					offset := 26
+					if !addr.Is4() {
+						packet = append(ipv6Packet(false), make([]byte, 12)...)
+						binary.BigEndian.PutUint16(packet[18:20], 28)
+						packet[54] = 6
+						packet[74] = 0x50
+						offset = 22
+					}
+					if !source {
+						offset += len(addr.AsSlice())
+					}
+					check := func(candidate netip.Addr) {
+						t.Helper()
+						copy(packet[offset:], candidate.AsSlice())
+						want := uint32(2)
+						if prefix.Contains(candidate) {
+							want = ^uint32(0)
+						}
+						verdict(t, m, "meter", packet, want)
+						verdict(t, m, "meter_egress", packet, want)
+					}
+					check(addr)
+					for _, bit := range []int{bits - 1, bits} {
+						if bit < 0 || bit >= addr.BitLen() {
+							continue
+						}
+						changed := addr.AsSlice()
+						changed[bit/8] ^= 1 << (7 - bit%8)
+						candidate, ok := netip.AddrFromSlice(changed)
+						if !ok {
+							t.Fatal("invalid test address")
+						}
+						check(candidate)
+					}
+				})
+			}
+		}
 	}
 }
 

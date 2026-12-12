@@ -127,17 +127,19 @@ static __always_inline int deny(struct flow_key *key, __u8 direction,
 
 static __noinline int address_matches(const __u8 *address, const __u8 *network,
                                            __u8 prefix) {
-    int matches = 1;
-#pragma unroll
-    for (int i = 0; i < 16; i++) {
-        int bits = (int)prefix - i * 8;
-        if (bits > 0) {
-            __u8 mask = bits >= 8 ? 255 : (__u8)(255 << (8 - bits));
-            if ((address[i] & mask) != network[i])
-                matches = 0;
-        }
+    // Two word masks avoid the verifier's branch expansion across 16 bytes.
+    __u64 value[2], expected[2];
+    __builtin_memcpy(value, address, sizeof(value));
+    __builtin_memcpy(expected, network, sizeof(expected));
+    if (prefix < 64) {
+        __u64 mask = prefix ? __builtin_bswap64(~0ULL << (64 - prefix)) : 0;
+        return ((value[0] ^ expected[0]) & mask) == 0;
     }
-    return matches;
+    if (value[0] != expected[0])
+        return 0;
+    prefix -= 64;
+    __u64 mask = prefix < 64 ? (prefix ? __builtin_bswap64(~0ULL << (64 - prefix)) : 0) : ~0ULL;
+    return ((value[1] ^ expected[1]) & mask) == 0;
 }
 
 static __noinline int rule_matches(struct firewall_rule *r, struct flow_key *k,

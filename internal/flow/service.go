@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"sort"
@@ -50,6 +51,7 @@ type Service struct {
 	dropLog     *os.File
 	dropHTTP    *dropHTTPExporter
 	logHost     string
+	log         *slog.Logger
 }
 
 type udpWriter struct {
@@ -74,7 +76,8 @@ func (w *udpWriter) Write(b []byte) (int, error) {
 	return w.conn.Write(b)
 }
 
-func New(ctx context.Context, c Config) (*Service, error) {
+func New(ctx context.Context, c Config, log *slog.Logger) (*Service, error) {
+	log.Info("validating eBPF monitoring")
 	if err := platformReady(); err != nil {
 		return nil, err
 	}
@@ -103,7 +106,7 @@ func New(ctx context.Context, c Config) (*Service, error) {
 	if err != nil {
 		return nil, errors.Join(err, conn.Close())
 	}
-	s := &Service{config: c, interfaces: make(map[int]*observed), attach: attachMeter,
+	s := &Service{config: c, interfaces: make(map[int]*observed), attach: attachMeter, log: log,
 		options: options, clock: monotonic, now: time.Now, writer: &udpWriter{conn: conn}}
 	// Preserve the resolved destination across retries so capture exclusion stays exact.
 	s.connect = func(ctx context.Context) (net.Conn, error) {
@@ -346,12 +349,24 @@ func (s *Service) Sync(interfaces []Interface) error {
 			errs = append(errs, err)
 			continue
 		}
+		started := time.Now()
+		if s.log != nil {
+			s.log.Info("attaching eBPF monitoring", "interface", iface.Name, "ifindex", iface.Index)
+		}
 		m, err := s.attach(iface, options)
 		if err != nil {
+			if s.log != nil {
+				s.log.Error("eBPF attachment failed", "interface", iface.Name, "ifindex", iface.Index,
+					"duration_ms", time.Since(started).Milliseconds(), "error", err)
+			}
 			errs = append(errs, fmt.Errorf("monitor %s: %w", iface.Name, err))
 			continue
 		}
 		s.interfaces[iface.Index] = &observed{iface: iface, meter: m, table: newTable(s.config), firewall: options.firewall}
+		if s.log != nil {
+			s.log.Info("eBPF monitoring attached", "interface", iface.Name, "ifindex", iface.Index,
+				"duration_ms", time.Since(started).Milliseconds())
+		}
 	}
 	return errors.Join(errs...)
 }
