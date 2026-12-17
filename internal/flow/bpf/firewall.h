@@ -207,8 +207,10 @@ static __noinline int established(struct flow_key *key, __u8 direction,
         allow = 1;
     } else if (state->stage >= 3 && (flags & 0x14) && !(flags & 2)) {
         allow = 1;
-    } else if (reverse && state->stage <= 2 && (flags & 0x17) == 0x12) {
-        state->stage = 2;
+    } else if (reverse && state->stage <= 3 && (flags & 0x17) == 0x12) {
+        // A retransmitted SYN/ACK must not downgrade an established handshake.
+        if (state->stage < 3)
+            state->stage = 2;
         allow = 1;
     } else if (!reverse && state->stage == 2 && (flags & 0x16) == 0x10) {
         state->stage = 3;
