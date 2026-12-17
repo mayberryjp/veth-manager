@@ -652,6 +652,14 @@ failures, attach failures, metering losses and socket errors are explicit
 errors in journald; attachment and export errors are retried without changing
 rename results. `operation: once` and `dry_run: true` cannot enable monitoring.
 
+The packaged systemd service retries failed worker starts every 15 seconds,
+within its five-starts-per-60-seconds budget. Repeated transient collector DNS
+or routing failures therefore do not exhaust automatic restarts; a later start
+can recover when the network returns, without `reset-failed`. Invalid
+configuration still fails explicitly and is logged on every startup attempt;
+correct the YAML rather than relying on retries to repair it. Custom units
+or drop-ins overriding these restart settings must preserve this timing budget.
+
 **Migration is required for existing JSON configurations.** Convert settings
 to YAML, save as `ipfix.yaml` beside `manager.yaml`, and set `enabled: true`
 before restarting. JSON content is rejected even if

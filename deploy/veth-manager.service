@@ -11,7 +11,8 @@ Type=simple
 User=root
 ExecStart=/usr/sbin/veth-manager
 Restart=on-failure
-RestartSec=5
+# Keep rapid startup failures within the five-starts-per-minute budget.
+RestartSec=15
 RuntimeDirectory=veth-manager
 RuntimeDirectoryMode=0755
 StateDirectory=veth-manager

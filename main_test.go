@@ -13,12 +13,59 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
 	"veth-manager/internal/firewall"
 )
+
+func TestServiceRestartPolicyRecoversAfterTransientStartupFailures(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("deploy", "veth-manager.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := make(map[string]string)
+	var section string
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "[") {
+			section = line
+		} else if key, value, ok := strings.Cut(line, "="); ok {
+			settings[section+"."+key] = value
+		}
+	}
+	if settings["[Service].Restart"] != "on-failure" {
+		t.Fatal("startup failures must schedule automatic restarts")
+	}
+	seconds := func(key string) int {
+		t.Helper()
+		n, err := strconv.Atoi(settings[key])
+		if err != nil || n <= 0 {
+			t.Fatalf("%s must be a positive number: %q", key, settings[key])
+		}
+		return n
+	}
+	window := seconds("[Unit].StartLimitIntervalSec")
+	burst := seconds("[Unit].StartLimitBurst")
+	delay := seconds("[Service].RestartSec")
+
+	// A rolling window is at least as strict as systemd's fixed start-limit window.
+	var starts []int
+	failures := 3 * burst
+	for attempt := 0; attempt <= failures; attempt++ {
+		now := attempt * delay
+		for len(starts) > 0 && now-starts[0] >= window {
+			starts = starts[1:]
+		}
+		if len(starts) >= burst {
+			t.Fatalf("restart at %ds is rate-limited after %d failures; network recovery after %d failures cannot restart the service",
+				now, attempt, failures)
+		}
+		starts = append(starts, now)
+	}
+}
 
 func TestSandoSyncCLIHelper(t *testing.T) {
 	if os.Getenv("VETH_SANDO_CLI_TEST") != "1" {
