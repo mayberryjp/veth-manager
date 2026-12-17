@@ -4,7 +4,8 @@ set -euo pipefail
 [[ $# == 1 && -f "$1" ]] || { echo "Usage: sudo bash $0 FLOW_TEST_BINARY" >&2; exit 1; }
 [[ $EUID == 0 ]] || { echo 'This test requires root and systemd' >&2; exit 1; }
 
-fixture=$(mktemp -d /run/veth-manager-sando-test.XXXXXX)
+# /run can be mounted noexec; the fixture includes the test executable.
+fixture=$(mktemp -d /usr/local/lib/veth-manager-sando-test.XXXXXX)
 state=$(mktemp -d /var/lib/veth-manager-sando-test.XXXXXX)
 unit=${state##*/}
 cleanup() {
