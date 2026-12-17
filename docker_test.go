@@ -152,6 +152,11 @@ func TestEventWatcherStopsOnCancellation(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	session, err := newDockerSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.session = session
 	changes := make(chan struct{}, 1)
 	done := make(chan struct{})
 	go func() {
@@ -163,11 +168,17 @@ func TestEventWatcherStopsOnCancellation(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("event subscription did not connect")
 	}
+	if _, err := session.current(ctx); err != nil {
+		t.Fatalf("event subscription did not enable sequencing: %v", err)
+	}
 	cancel()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("event watcher did not stop")
+	}
+	if _, err := session.current(context.Background()); err == nil {
+		t.Fatal("disconnected event watcher left sequencing enabled")
 	}
 }
 

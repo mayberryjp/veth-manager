@@ -59,10 +59,27 @@ func TestConfigMigration(t *testing.T) {
 	if err := os.WriteFile(path, []byte("collector: localhost:4739\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+
 	if _, err := LoadConfig(path); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadConfig(filepath.Join(dir, "ipfix.json")); err == nil || !strings.Contains(err.Error(), "migrate") {
 		t.Fatal("JSON migration must fail explicitly")
+	}
+}
+
+func TestConfigExplicitEnablement(t *testing.T) {
+	c, err := readConfig(strings.NewReader("enabled: false\n"))
+	if err != nil || c.Enabled {
+		t.Fatalf("disabled monitoring requires collector: %+v %v", c, err)
+	}
+	c, err = readConfig(strings.NewReader("enabled: true\ncollector: localhost:4739\n"))
+	if err != nil || !c.Enabled {
+		t.Fatalf("enabled monitoring rejected: %+v %v", c, err)
+	}
+	for _, text := range []string{"enabled: true\n", "enabled: 'true'\n"} {
+		if _, err := readConfig(strings.NewReader(text)); err == nil {
+			t.Fatalf("invalid monitoring configuration accepted: %s", text)
+		}
 	}
 }

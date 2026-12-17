@@ -32,6 +32,14 @@ func TestManagerConfigOptInAndValidation(t *testing.T) {
 		{"JSON", `{"renaming":{"enabled":true}}`, false, false, true},
 		{"alias", "renaming: &section {}\norphan_cleanup: *section\n", false, false, true},
 		{"empty", "", false, false, true},
+		{"worker settings", "operation: once\ndry_run: true\ninterval: 2s\nmapping_file: mappings.json\nrenaming:\n  mode: alternative\nvnstat:\n  enabled: false\nrule_analysis:\n  since: 7d\n  sort: bytes\n", false, false, false},
+		{"invalid mode", "renaming:\n  mode: invalid\n", false, false, true},
+		{"invalid operation", "operation: invalid\n", false, false, true},
+		{"short worker interval", "interval: 500ms\n", false, false, true},
+		{"quoted dry run", "dry_run: 'true'\n", false, false, true},
+		{"quoted vnstat toggle", "vnstat:\n  enabled: 'true'\n", false, false, true},
+		{"empty executable", "vnstat:\n  executable: ''\n", false, false, true},
+		{"dry run sync", "operation: sando-sync\ndry_run: true\n", false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "manager.yaml")
@@ -47,6 +55,12 @@ func TestManagerConfigOptInAndValidation(t *testing.T) {
 			}
 			if tc.name == "cleanup only" && (got.OrphanCleanup.interval != 2*time.Second || got.OrphanCleanup.minAge != 3*time.Second) {
 				t.Fatalf("configured cleanup timing ignored: %+v", got)
+			}
+			if tc.name == "worker settings" && (got.Operation != "once" || !got.DryRun ||
+				got.interval != 2*time.Second || got.MappingFile != "mappings.json" ||
+				got.Renaming.Mode != "alternative" || got.VNStat.Enabled ||
+				got.RuleAnalysis.Since != "7d" || got.RuleAnalysis.Sort != "bytes") {
+				t.Fatalf("worker YAML settings ignored: %+v", got)
 			}
 		})
 	}

@@ -27,6 +27,7 @@ archives:
       - deploy/veth-manager.service
       - deploy/manager.yaml
       - deploy/docker.yaml
+      - deploy/github.yaml
       - deploy/ipfix.example.yaml
       - deploy/ipfix.conf
       - deploy/firewall.example.yaml
@@ -61,6 +62,11 @@ nfpms:
         type: config
         file_info:
           mode: 0644
+      - src: deploy/github.yaml
+        dst: /etc/veth-manager/github.yaml
+        type: config
+        file_info:
+          mode: 0600
       - src: deploy/veth-manager.logrotate
         dst: /etc/logrotate.d/veth-manager
         type: config

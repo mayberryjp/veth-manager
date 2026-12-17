@@ -75,32 +75,41 @@ func startupSettings() dockerConfig {
 	return dockerConfig{ControlContainerStartOrder: true, order: []string{"alpha", "beta"}}
 }
 
-func TestDockerInvocationParsing(t *testing.T) {
-	id := strings.Repeat("a", 32)
-	for _, tc := range []struct {
-		name, output string
-		invalid      bool
-	}{
-		{"active", "InvocationID=" + id + "\nActiveState=active\n", false},
-		{"reload", "ActiveState=reloading\nInvocationID=" + id + "\n", false},
-		{"activating", "InvocationID=" + id + "\nActiveState=activating\n", true},
-		{"inactive", "InvocationID=\nActiveState=inactive\n", true},
-		{"missing ID", "ActiveState=active\n", true},
-		{"invalid ID", "ActiveState=active\nInvocationID=not-an-id\n", true},
-		{"zero ID", "ActiveState=active\nInvocationID=" + strings.Repeat("0", 32) + "\n", true},
-		{"duplicate ID", "ActiveState=active\nInvocationID=" + id + "\nInvocationID=" + id + "\n", true},
-		{"unknown property", "ActiveState=active\nMainPID=123\nInvocationID=" + id + "\n", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := parseDockerInvocation(tc.output)
-			if (err != nil) != tc.invalid || (!tc.invalid && got != id) {
-				t.Fatalf("invocation=%q error=%v", got, err)
-			}
-		})
+func TestDockerSessionRequiresConnectionAndChangesOnReconnect(t *testing.T) {
+	session, err := newDockerSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := session.current(ctx); err == nil {
+		t.Fatal("startup allowed before Docker connects")
+	}
+	session.connect()
+	first, err := session.current(ctx)
+	if err != nil || !validInvocationID(first) {
+		t.Fatalf("connected session: %q %v", first, err)
+	}
+	session.disconnect()
+	if _, err := session.current(ctx); err == nil {
+		t.Fatal("startup allowed while disconnected")
+	}
+	session.connect()
+	next, err := session.current(ctx)
+	if err != nil || next == first {
+		t.Fatalf("reconnect reused session: %q %v", next, err)
+	}
+	restarted, err := newDockerSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.connect()
+	id, err := restarted.current(ctx)
+	if err != nil || id == next {
+		t.Fatalf("manager restart reused session: %q %v", id, err)
 	}
 }
 
-func TestCompletedStartupSurvivesManagerRestartAndContainerChanges(t *testing.T) {
+func TestCompletedStartupSurvivesControllerReconstructionWithinSession(t *testing.T) {
 	id := strings.Repeat("a", 32)
 	starter := testContainerStarter(t, &id)
 	d := startupFixture()
@@ -130,6 +139,33 @@ func TestCompletedStartupSurvivesManagerRestartAndContainerChanges(t *testing.T)
 	if err := restarted.run(context.Background(), d, settings, false, log); err != nil ||
 		!reflect.DeepEqual(d.started, []string{"a", "b", "b", "a", "c"}) {
 		t.Fatalf("new Docker invocation did not run new order: %v %v", d.started, err)
+	}
+}
+
+func TestReconnectedSessionSequencesStoppedContainersOnly(t *testing.T) {
+	session, err := newDockerSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.connect()
+	starter := containerStarter{statePath: filepath.Join(t.TempDir(), "startup.json"), invocation: session.current}
+	d := startupFixture()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx := context.Background()
+	if err := starter.run(ctx, d, startupSettings(), false, log); err != nil {
+		t.Fatal(err)
+	}
+	c := d.containersByID["a"]
+	c.State.Running = false
+	d.containersByID["a"] = c
+	session.disconnect()
+	if err := starter.run(ctx, d, startupSettings(), false, log); err == nil {
+		t.Fatal("disconnected API allowed startup")
+	}
+	session.connect()
+	if err := starter.run(ctx, d, startupSettings(), false, log); err != nil ||
+		!reflect.DeepEqual(d.started, []string{"a", "b", "a"}) {
+		t.Fatalf("reconnection restarted running containers or missed stopped ones: %v %v", d.started, err)
 	}
 }
 
@@ -238,17 +274,17 @@ func TestStartupProgressWriteFailureStopsFurtherStarts(t *testing.T) {
 	}
 }
 
-func TestStartupWaitsForDockerServiceAndAPI(t *testing.T) {
+func TestStartupWaitsForDockerSessionAndAPI(t *testing.T) {
 	id := strings.Repeat("a", 32)
 	starter := testContainerStarter(t, &id)
 	getInvocation := starter.invocation
 	starter.invocation = func(context.Context) (string, error) {
-		return "", errors.New("Docker service is activating")
+		return "", errors.New("Docker event API is disconnected")
 	}
 	d := startupFixture()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	if err := starter.run(context.Background(), d, startupSettings(), false, log); err == nil || d.inventoryCalls != 0 {
-		t.Fatalf("inactive Docker service was used: %v", err)
+		t.Fatalf("disconnected Docker session was used: %v", err)
 	}
 	starter.invocation = getInvocation
 	d.inventoryError = errors.New("Docker API is not ready")

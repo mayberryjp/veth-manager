@@ -16,7 +16,8 @@ names and monitoring registrations up to date as containers are recreated.
 | vnStat integration | Add container interfaces to vnStat and keep their reporting names readable as containers are recreated. Requires vnStat 2.x. |
 | Traffic monitoring | Send connection and traffic-volume records to your IPFIX collector using eBPF. Works without renaming interfaces. |
 | Container firewall | Allow or block container connections, preview blocks without enforcing them, and import allow rules from Sando. |
-| Container startup order | Start existing containers in your chosen order when Docker starts. Orders start requests; it does not wait for applications to become ready. |
+| Container startup order | Start existing containers in order on worker startup and Docker API reconnection. Orders start requests; it does not wait for applications to become ready. |
+| GitHub Compose redeployment | Watch Compose file contents in GitHub and redeploy changed projects independently of startup ordering and stopped-container recovery. |
 | DHCP network cleanup | Remove leftover network interface pairs from supported docker-net-dhcp bridge networks after verifying they are no longer in use. |
 
 Enable the features you need through configuration. Unlabeled containers are never
@@ -118,8 +119,11 @@ For a no-interruption naming strategy, configure
 
 ### 4. Preview without changing anything
 
+Use a separate configuration directory for the preview. Copy `manager.yaml`
+there, set `operation: once`, `dry_run: true`, and `mapping_file: ""`, then run:
+
 ```bash
-sudo veth-manager --manager-config=/etc/veth-manager/manager.yaml --once --dry-run
+sudo env VETH_MANAGER_CONFIG=/path/to/preview/manager.yaml veth-manager
 ```
 
 Check that the JSON output identifies the expected container and requested
@@ -153,7 +157,8 @@ mapping to `/run/veth-manager/mappings.json`.
 - [Supported networks](#macvlan-and-docker-net-dhcp-networks) and [container labels](#labels)
 - [Upgrades and removal](#upgrade-and-uninstall)
 - [Building from source](#build-and-preview) and [manual service installation](#install-as-a-host-service)
-- [Operation](#operation), [flags](#flags) and [mapping output](#mapping-output)
+- [Operation](#operation), [YAML configuration](#yaml-configuration) and [mapping output](#mapping-output)
+- [GitHub Compose redeployment](#github-compose-redeployment)
 - [Host validation](#validation-on-your-ubuntu-host) and [publishing releases](#publishing-releases)
 
 ## Installation options
@@ -217,8 +222,12 @@ compromised repository or publisher.
 
 ## Manager configuration: opt-in renaming and periodic cleanup
 
-The daemon reads `/etc/veth-manager/manager.yaml` by default; use
-`--manager-config=/path/to/manager.yaml` to select a different file.
+The daemon reads `/etc/veth-manager/manager.yaml` by default. It accepts **no
+command-line switches**. For a different configuration directory, set
+`VETH_MANAGER_CONFIG=/path/to/manager.yaml`; Docker, IPFIX, firewall and GitHub
+configuration are read from sibling `docker.yaml`, `ipfix.yaml`, `firewall.yaml`
+and `github.yaml` files. This environment variable only locates configuration;
+all settings and one-shot operations are specified in YAML.
 **Renaming and orphan deletion are both disabled unless explicitly enabled.**
 An absent default file keeps both disabled; an explicitly selected missing file,
 unreadable file, or invalid configuration fails startup. YAML only: unknown and
@@ -239,14 +248,15 @@ orphan_cleanup:
 
 Set either `enabled` to `true` independently. `renaming.enabled` gates all
 primary and alternative-name mutations, including primary-repair state changes
-and stale-name reclamation. `--mode` selects the naming strategy but does not
+and stale-name reclamation. `renaming.mode` selects the naming strategy but does not
 enable it. Existing interface names are not undone when renaming is disabled.
 Verified labeled endpoints can still be registered with vnStat and monitored
 by the independent IPFIX/firewall configuration without renaming.
 
 **Upgrade action:** to retain automatic renaming, explicitly set
-`renaming.enabled: true` before restarting the new binary. Old `--mode` overrides
-alone no longer enable renaming. Cleanup remains disabled unless opted in.
+`renaming.enabled: true` before restarting the new binary. Migrate all old worker
+arguments into YAML and remove argument-bearing systemd `ExecStart` overrides.
+IPFIX now requires `enabled: true` in its YAML. Cleanup remains opt-in.
 
 Automatic cleanup is daemon-only, runs at startup to begin observation, then
 every `orphan_cleanup.interval`, independently of the rename scan interval.
@@ -281,14 +291,15 @@ bridge networks are never cleanup targets. Every verified deletion is logged
 with both names and ifindexes; failures are explicit and retried after a fresh
 grace period. Renaming and cleanup execute serially in the daemon.
 
-For read-only validation, stop the mutating service and run:
+For read-only validation, set `dry_run: true` in a separate manager configuration,
+retain `operation: daemon`, stop the mutating service, and run:
 
 ```bash
-sudo veth-manager --manager-config=/etc/veth-manager/manager.yaml --dry-run
+sudo env VETH_MANAGER_CONFIG=/path/to/preview/manager.yaml veth-manager
 ```
 
 This runs periodic observations and logs eligible pairs as `would delete`
-after the grace period, without changing interfaces or vnStat. `--once` cannot
+after the grace period, without changing interfaces or vnStat. `operation: once` cannot
 be combined with enabled orphan cleanup because it cannot establish repeated
 observation. Do not run a second mutating manager concurrently.
 
@@ -302,8 +313,7 @@ veths but interrupts containers and does not prevent recurrence.
 
 ## Docker connection, startup order and stopped-container recovery
 
-The daemon reads `/etc/veth-manager/docker.yaml` by default. Use
-`--docker-config=/path/to/docker.yaml` to select another file. The package
+The daemon reads `docker.yaml` beside the manager configuration. The package
 installs this administrator-preserved file with startup sequencing disabled
 and an empty container selection (so recovery starts nothing):
 
@@ -326,10 +336,10 @@ start_order: "container1 container2 container3 *"
 `control_container_start_order` defaults to `false` and gates only container
 startup sequencing, not Docker access for interface reconciliation or
 cleanup or continuous recovery. Set it to `false` to disable sequencing while
-preserving `start_order`; an omitted flag also disables sequencing.
-An empty order starts nothing regardless of the flag.
+preserving `start_order`; an omitted setting also disables sequencing.
+An empty order starts nothing regardless of the setting.
 An enabled empty sequence is also recorded as complete; adding names later
-affects the next Docker invocation, not the current one.
+affects the next worker startup or Docker event API reconnection.
 
 **Upgrade from v0.1.2:** a nonempty `start_order` alone no longer enables
 management. Explicitly set `control_container_start_order: true` to retain it.
@@ -338,18 +348,16 @@ Entries are exact Docker **container names**, not Compose service names; use
 `docker ps -a --format '{{.Names}}'` to find them. Docker Compose restart
 policies must be set to `restart: "no"` (not `never`) for managed containers.
 Disable other lifecycle automation that could start them independently.
-This tool starts existing containers; it does not create containers or run
-`docker compose up`.
+This startup controller only starts existing containers. The separately enabled
+GitHub controller below can create and recreate containers using Compose.
 
-Startup sequencing requires the local, systemd-managed `docker.service`.
-The daemon reads its `ActiveState` and `InvocationID` with `systemctl`.
-The invocation ID changes when systemd starts or restarts Docker, but not when
-veth-manager restarts or a Docker event stream reconnects. Docker must be active
-and its API must successfully return the container inventory before planning
-any starts. Events and the periodic `--interval` scan (default 30s) recheck the
-service identity; an event-stream disconnect alone is not a restart signal.
+Startup sequencing uses only the Docker API; the worker never invokes
+`systemctl`. It runs once per worker startup and successful Docker event API
+reconnection. A reconnection is not proof of a Docker restart: it deliberately
+triggers a fresh sequence, leaving running containers untouched. The event API
+must be connected and the inventory must succeed before planning starts.
 
-For each previously unprocessed invocation, the controller captures the
+For each previously unprocessed connection session, the controller captures the
 configured sequence of existing container IDs. Stopped containers are started
 serially; running containers are marked processed without restarting them.
 Each start request must succeed before proceeding; application health or
@@ -358,17 +366,16 @@ but successfully processed containers are not started again during those retries
 A captured container that is removed or renamed is logged and skipped rather
 than replaced by a newly created container with the same name.
 
-Progress and the completed invocation ID are atomically saved in
+Progress and the completed connection-session ID are atomically saved in
 `/var/lib/veth-manager/docker-startup.json`. Once complete, there are **no further
-starts from the startup sequencer for that Docker invocation**, even if a container crashes,
-Compose replaces it, the order changes, or veth-manager restarts. Renaming,
-cleanup and monitoring continue normally. Only a new Docker service invocation
-allows another startup sequence. `--dry-run` reads existing state and logs
+starts from the startup sequencer for that connection session**, even if a container crashes,
+Compose replaces it or the order changes. Renaming, cleanup and monitoring
+continue normally. A worker restart or API reconnection allows another startup
+sequence. `dry_run: true` reads existing state and logs
 pending starts without writing state or starting containers.
 
 Startup sequencing is separate from the continuous recovery described below.
-On the first enabled run, if no state file exists, the current active Docker
-invocation is treated as unprocessed and runs one initial sequence. Retain the
+Each worker startup gets a new connection-session identity. Retain the
 state file across manager restarts and package upgrades. The packaged service
 creates its persistent directory with `StateDirectory=veth-manager`; manual
 installs must permit writes there. Missing initial state is normal; unreadable
@@ -393,11 +400,11 @@ An absent default configuration selects no containers and preserves the
 existing socket default. An explicitly selected missing file or invalid file
 fails startup. Configuration is YAML only: unknown/duplicate keys, invalid
 types, aliases, multiple documents, duplicate names and multiple wildcards are
-rejected. Restart the service to reload changes. `--dry-run` logs the sequence
+rejected. Restart the service to reload changes. `dry_run: true` logs the sequence
 without starting containers when control is enabled.
-`control_container_start_order: true` cannot be used with `--once`, which
+`control_container_start_order: true` cannot be used with `operation: once`, which
 remains a read-only container lifecycle command. A saved order with control
-disabled does not prevent `--once`.
+disabled does not prevent `operation: once`.
 
 ### Automatic recovery and upgrade maintenance
 
@@ -407,7 +414,8 @@ selected by `start_order`, including `*` expansion, in the configured order.
 An empty order selects nothing. Missing configured names or inventory errors
 defer recovery rather than guessing which containers to start.
 Set `restart_stopped_containers: false` to disable recovery; disable both
-flags to prevent all container starts.
+settings to prevent these controllers from starting containers. GitHub
+redeployment has its own independent enablement.
 
 **Behavior change:** an existing nonempty `start_order` now enables continuous
 recovery unless `restart_stopped_containers: false` is explicitly configured,
@@ -421,7 +429,7 @@ recovery targets. A new container ID, rename, observed running state, or changed
 stop timestamp resets the grace period. Manager restarts conservatively begin
 a fresh observation period rather than immediately starting old stopped
 containers. Recovery works without systemd startup sequencing and is disabled
-entirely by `--once`.
+entirely by `operation: once`.
 
 Exclude jobs and intentionally retired containers from recovery with this
 Docker Compose label:
@@ -466,36 +474,113 @@ from 30 seconds up to 30 minutes; other selected containers can still recover.
 Startup-sequence failures defer recovery for that scan to preserve sequencing.
 Start attempts, successes, failures and grace-period deferrals include container
 names/IDs in the service log; repeated unchanged deferrals are suppressed.
-`--dry-run` logs eligible recovery starts without starting containers. Docker
+`dry_run: true` logs eligible recovery starts without starting containers. Docker
 offers no atomic inspect-and-start operation, so external lifecycle managers
 must cooperate with the maintenance hold to avoid races.
 
 `endpoint` accepts an absolute Unix socket path, `unix:///path/to/docker.sock`,
 or `tcp://127.0.0.1:2375` (also DNS and bracketed IPv6 with an explicit port).
-An explicitly supplied `--socket` overrides the configured endpoint. The
-connection is shared by startup management, event watching, interface
+The connection is shared by startup management, event watching, interface
 reconciliation and cleanup: it must point to the Docker Engine **on this
 Linux host**, not a remote host whose namespaces/interfaces are inaccessible.
 TCP is unencrypted and unauthenticated; do not expose Docker port 2375 to
 untrusted networks. TLS endpoints are not supported.
 
-The base systemd unit permits Unix sockets only. For TCP, add a drop-in using
-`sudo systemctl edit veth-manager.service`:
+The supplied service permits Unix, netlink, IPv4 and IPv6 sockets. Systemd is
+an optional service supervisor, not a dependency of the worker's Docker logic.
 
-```ini
-[Service]
-RestrictAddressFamilies=
-RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+## GitHub Compose redeployment
+
+This is a third, independent lifecycle controller. Startup ordering starts
+existing containers in order; stopped-container recovery restarts selected
+exited containers after a grace period; GitHub redeployment applies a changed
+Compose file and can create or recreate the project's containers.
+
+Configure `/etc/veth-manager/github.yaml` (or the sibling of your selected
+manager configuration):
+
+```yaml
+enabled: true
+api_token: "YOUR_GITHUB_API_TOKEN"
+check_interval: 5m
+deployment_timeout: 10m
+docker_executable: docker
+projects:
+  - name: my-app
+    repository: owner/repo
+    ref: main
+    compose_file: compose.yaml
 ```
 
-Then run `sudo systemctl daemon-reload` and restart the service. Preserve any
-existing IPFIX/firewall drop-ins and custom arguments.
+Use the existing Compose project name when adopting a deployed project;
+a different name can create a separate stack. `ref` selects a branch, tag or
+commit. `compose_file` is a repository-relative path; nested directories work.
+Each project watches one Compose file. Project names must be unique.
+
+Use a fine-grained GitHub API token granting **Contents: read** for only the
+selected repositories. This uses HTTPS API authentication, not SSH keys.
+Protect `github.yaml` with mode `0600`; the package installs it with that mode.
+Do not commit a real token. Tokens are not supplied to Compose or forwarded
+to a different origin when following archive redirects.
+
+Install the official Docker CLI and Docker Compose plugin on the worker host,
+and set `docker_executable` if the executable is not on its PATH. These are
+optional dependencies of this feature only. The worker directly launches
+Compose without a shell; it never runs `git` or `systemctl`. The deployment
+uses the same Docker `endpoint` as the other controllers. Configure registry
+access separately when using private images; the GitHub token is not a
+container-registry credential.
+
+On the first enabled check, the project is deployed. On later checks:
+
+1. Resolve the configured ref and fetch a snapshot of that exact commit.
+2. Compare the watched Compose file's bytes with its last successfully applied
+   content hash. A new commit elsewhere in the repository does not redeploy.
+3. If changed, validate the Compose project, then apply it using Compose
+   `up --detach --force-recreate --pull always --build --wait`.
+4. Persist the successful content hash only after deployment succeeds.
+   Download, validation, deployment and state-write failures are logged and
+   retried at later checks.
+
+A pending deployment is recorded before Compose can mutate Docker. If a
+deployment fails partially and GitHub reverts to the previously successful
+file, that file is still reapplied rather than incorrectly skipped.
+
+A file change recreates the project's services, even if it is only a comment
+change. Restarting an existing container alone cannot apply changed Compose
+configuration. Image-tag changes in the registry, changes to other repository
+files and application source changes **do not trigger deployment** unless the
+watched Compose file also changes. When it does, deployment uses the complete
+new repository snapshot, including relative environment files and build inputs.
+Compose resolves relative inputs from the directory containing the Compose file.
+
+Repositories must be trusted: Compose definitions and builds can exercise
+root-equivalent Docker access. Archives containing symlinks, hardlinks, special
+files or path traversal are rejected; submodule contents are not fetched.
+Archives are limited to 128 MiB compressed, 512 MiB decompressed and 20,000
+entries. GitHub Enterprise and multiple-file Compose overrides are not supported.
+
+Deployment state and immutable snapshots live under
+`/var/lib/veth-manager/github`. Snapshots are retained, including after failed
+deployments, because running containers may bind-mount them. Monitor disk usage
+and remove obsolete snapshots only after verifying no container uses them.
+There is no automatic rollback: a failed Compose operation may have partially
+updated a project, and the next check retries it. Compose output is suppressed
+to avoid leaking configuration secrets; errors identify the failed phase and
+process exit status.
+
+Startup/recovery mutations are paused during GitHub checks and deployments,
+and the existing Docker maintenance hold also prevents GitHub deployment.
+Startup order does not replace Compose's own `depends_on` semantics during a
+redeployment. No `compose down` or automatic orphan removal is performed.
+`dry_run: true` fetches and plans without invoking Compose or recording a
+successful deployment. `operation: once` cannot enable GitHub polling.
 
 ## Optional eBPF / IPFIX traffic monitoring
 
 IPFIX remains independent of the manager's renaming and cleanup enablement.
 Enable the independent exporter
-with `--ipfix-config=/etc/veth-manager/ipfix.yaml`. It monitors only verified
+with `enabled: true` in `ipfix.yaml`. It monitors only verified
 host-side veths belonging to containers managed by the existing rename labels,
 including DHCP bridge veths. Unlabeled containers, macvlan, shared bridges,
 physical NICs and container-side interfaces are excluded. Failed or ambiguous
@@ -515,21 +600,22 @@ Copy and edit the supplied example, then install the opt-in systemd drop-in:
 ```bash
 sudo install -d -m 0755 /etc/veth-manager /etc/systemd/system/veth-manager.service.d
 sudo install -m 0644 /usr/share/doc/veth-manager/ipfix.example.yaml /etc/veth-manager/ipfix.yaml
-# Set collector and timers in /etc/veth-manager/ipfix.yaml before starting.
+# Set enabled: true, collector and timers in /etc/veth-manager/ipfix.yaml.
 sudo install -m 0644 /usr/share/doc/veth-manager/ipfix.conf /etc/systemd/system/veth-manager.service.d/ipfix.conf
 sudo systemctl daemon-reload
 sudo systemctl restart veth-manager
 ```
 
 For source installs, use `deploy/ipfix.example.yaml` and `deploy/ipfix.conf`
-instead. Preserve any custom naming flags when editing the drop-in's
-`ExecStart`. The base unit remains unchanged and needs no extra capabilities
-or network address families when monitoring is disabled.
+instead. The drop-in grants capabilities only; feature settings and naming
+remain in YAML. The base unit needs no extra BPF capabilities when monitoring
+is disabled.
 
 Example configuration (YAML only, unknown/duplicate keys and invalid types
 are rejected; restart to reload):
 
 ```yaml
+enabled: true
 collector: "192.0.2.10:4739"
 observation_domain_id: 1
 active_timeout: 60s
@@ -564,11 +650,11 @@ not scaled totals; the collector can scale using the exported interval.
 Collector DNS is resolved at startup. Configuration failures, verifier
 failures, attach failures, metering losses and socket errors are explicit
 errors in journald; attachment and export errors are retried without changing
-rename results. `--once` and `--dry-run` cannot enable monitoring.
+rename results. `operation: once` and `dry_run: true` cannot enable monitoring.
 
 **Migration is required for existing JSON configurations.** Convert settings
-to YAML, save as `.yaml` or `.yml`, and update the service drop-in's
-`--ipfix-config` path before restarting. JSON content is rejected even if
+to YAML, save as `ipfix.yaml` beside `manager.yaml`, and set `enabled: true`
+before restarting. JSON content is rejected even if
 renamed to `.yaml`. Duration fields are strings, numeric fields are integers,
 and defaults apply only to omitted settings, not invalid/null values.
 
@@ -710,8 +796,8 @@ not hard-code record widths.
 
 ## Optional eBPF firewall and Sando ignore-list import
 
-Firewalling is **disabled by default**. Add
-`--firewall-config=/etc/veth-manager/firewall.yaml` alongside `--ipfix-config`.
+Firewalling is **disabled by default**. Place `firewall.yaml` alongside
+`manager.yaml` and `ipfix.yaml`, and enable IPFIX in its YAML.
 Only `enabled: true` activates enforcement; an omitted or false `enabled`
 leaves the exporter observational and does not open the drop log or load rules.
 Enabled firewalling requires daemon mode and IPFIX configuration. The same
@@ -805,19 +891,23 @@ results are a preview, not a guarantee of identical future traffic.
 
 ### Analyze firewall logs (read-only)
 
-```bash
-# Default: last 24 hours, ranked by logged packet count.
-sudo veth-manager --propose-rules --firewall-config=/etc/veth-manager/firewall.yaml
-# Last seven days, ranked by bytes; no configuration or Docker access needed.
-sudo veth-manager --propose-rules --firewall-log=/var/log/veth-manager/firewall-drops.log --since=7d --sort=bytes
+Create a separate manager configuration for analysis:
+
+```yaml
+operation: propose-rules
+rule_analysis:
+  log: /var/log/veth-manager/firewall-drops.log
+  since: 7d
+  sort: bytes
 ```
 
-`--since` accepts positive Go durations (e.g. `12h`, `168h`) or whole days
-(`7d`, where one day is 24 hours). `--sort` accepts `packets` (default) or
-`bytes`. An explicit `--firewall-log` overrides the configured `drop_log`.
+Run `sudo env VETH_MANAGER_CONFIG=/path/to/analysis/manager.yaml veth-manager`.
+`rule_analysis.since` accepts positive Go durations (e.g. `12h`, `168h`) or whole days
+(`7d`, where one day is 24 hours). `rule_analysis.sort` accepts `packets` (default) or
+`bytes`. An explicit `rule_analysis.log` overrides the configured `drop_log`.
 The command prints a table and exits without loading policy files, attaching
 eBPF, changing rules, or contacting Docker/Sando. Despite its name,
-`--propose-rules` provides review evidence, not generated/applied allow rules.
+`propose-rules` provides review evidence, not generated/applied allow rules.
 
 Before aggregation, TCP/UDP records with a source port lower than the destination
 port have their source/destination IPs swapped, destination port set to the
@@ -988,15 +1078,12 @@ Sando's `added` metadata is ignored. The currently published API has no
 authentication requirement; this client does not implement credentials.
 Use HTTPS or a trusted management network; redirects are rejected.
 
-```bash
-# Fetch, validate against manual rules, atomically replace only sando.yaml,
-# print the generated YAML, and exit. Works while firewalling is disabled.
-sudo veth-manager --firewall-config=/etc/veth-manager/firewall.yaml --sando-sync
-# Override sando_direction for this sync only (does not edit firewall.yaml).
-sudo veth-manager --firewall-config=/etc/veth-manager/firewall.yaml --sando-sync --sando-direction=ingress
-# Print the saved generated policy without contacting Sando.
-sudo veth-manager --firewall-config=/etc/veth-manager/firewall.yaml --sando-dump
-```
+Use a separate configuration directory with `operation: sando-sync` in
+`manager.yaml` and the desired `sando_direction` in sibling `firewall.yaml`.
+Run `sudo env VETH_MANAGER_CONFIG=/path/to/sync/manager.yaml veth-manager`
+to fetch, validate, save and print generated YAML. This works with firewalling
+disabled. Use `operation: sando-dump` to print saved rules without contacting
+Sando. Resolve relative rule paths relative to that firewall configuration.
 
 Without polling, sync is explicit only: no startup or periodic downloads. HTTP errors, invalid
 responses, duplicate IDs, responses exceeding 4 MiB and file-write failures exit
@@ -1005,8 +1092,7 @@ all imported rules, not manual rules. Both rule files must exist before
 enabling the firewall; missing policy files are startup errors.
 Sync validates and saves the whole policy; the per-veth limit is checked by
 the daemon when attaching or refreshing each endpoint, not during sync.
-`--sando-direction` accepts only `ingress`, `egress`, or `both` and requires
-`--sando-sync`; it cannot be used with `--sando-dump`. It changes the direction
+`sando_direction` accepts only `ingress`, `egress`, or `both`. It changes the direction
 written into generated rules, not the global enforcement scope. Assignment
 is done by the daemon using `sando_assignment` at attachment, since sync has
 no Docker endpoint inventory; the saved Sando file still contains all rules.
@@ -1108,7 +1194,7 @@ Set `drop_http_url` to the complete HTTP or HTTPS API endpoint, for example
 empty string disables forwarding. Remote delivery is JSON POST only, not
 syslog; remove the superseded `drop_syslog` key from earlier configurations.
 The local `drop_log` remains required and unchanged for rotation and
-`--propose-rules`.
+`operation: propose-rules`.
 
 Optionally set `drop_http_token` directly in the firewall YAML to the bearer
 token (without the `Bearer ` prefix). Empty or omitted disables authentication.
@@ -1236,7 +1322,7 @@ sudo logrotate --debug /etc/logrotate.d/veth-manager
 ```
 
 If `drop_log` uses a custom path, update the logrotate entry to match. Rotation
-does not change `--propose-rules`: it reads only the selected active log, not
+does not change `operation: propose-rules`: it reads only the selected active log, not
 archives, so its available history shrinks after rotation.
 
 After upgrading, check `/etc/logrotate.d/veth-manager` includes both paths:
@@ -1260,10 +1346,10 @@ Install the four supplied firewall examples from `/usr/share/doc/veth-manager/`
 `/etc/veth-manager/firewall.yaml`, `manual.example.yaml` as `manual.yaml`,
 `sando.example.yaml` as `sando.yaml`, and `firewall.conf` as
 `/etc/systemd/system/veth-manager.service.d/firewall.conf`. **Replace/remove the
-previous `ipfix.conf` drop-in** rather than having competing `ExecStart`
+previous `ipfix.conf` drop-in**. Remove legacy argument-bearing `ExecStart`
 overrides. Set your collector and Sando endpoint, sync and inspect the policy,
 then explicitly set `enabled: true`, run `systemctl daemon-reload`, and restart.
-Preserve custom naming flags. For a custom log directory, also configure
+Keep naming settings in `manager.yaml`. For a custom log directory, also configure
 systemd `ReadWritePaths`; the base unit uses `ProtectSystem=strict`.
 
 Enforcement begins only after successful attachment. Discovery/attachment
@@ -1275,7 +1361,7 @@ protection must survive daemon failure.
 
 ## Controlled primary-name repair
 
-With `renaming.enabled: true`, the default `--mode=primary-repair` gives the verified live host veth the
+With `renaming.enabled: true`, the default `renaming.mode: primary-repair` gives the verified live host veth the
 requested **kernel primary name**, not just an alternative name or vnStat
 alias. For example, traffic for the labeled container flows through
 `veth_youtube`, and `vnstat -i veth_youtube --days` selects that live interface.
@@ -1301,9 +1387,9 @@ Shared bridges, VLANs, physical NICs, and container-side links are never lowered
 by this repair. New or recreated labeled endpoints are reconciled automatically.
 
 Deploy the matching binary and systemd unit together. The packaged unit uses
-`--mode=primary-repair`; remove old mode overrides if you want the new default.
+`renaming.mode: primary-repair`; remove legacy command-line overrides.
 Explicitly enable renaming in `manager.yaml`; the mode alone does not opt in.
-The `--dry-run` flag reports planned repairs without changing links or vnStat.
+The `dry_run: true` setting reports planned repairs without changing links or vnStat.
 Successful repair retains the interface index, MAC, and bridge. The daemon
 does not configure addresses or routes.
 vnStat registration and aliases are reconciled using the resulting primary
@@ -1315,7 +1401,7 @@ after its observation grace period.
 
 ## Non-disruptive naming and monitoring
 
-The optional `--mode=auto` never attempts a primary rename. It adds an
+The optional `renaming.mode: auto` never attempts a primary rename. It adds an
 alternative name when available and synchronizes vnStat using the actual
 kernel primary name, not the alternative name. On every scan it detects
 missing registrations or incorrect aliases and repairs them, including after
@@ -1336,7 +1422,7 @@ Explicit primary/alternative modes retain strict naming behavior; primary
 mode does not take links down and can still fail on an UP device.
 vnStat must already be installed; vnstatd initializes and collects into its
 database. Startup/database failures remain visible and are retried.
-Use `--vnstat=off` to disable integration or `--vnstat=/path/to/vnstat` to
+Use `vnstat.enabled: false` to disable integration or `vnstat.executable: /path/to/vnstat` to
 require a particular executable. Container-namespace macvlan interfaces are
 not registered in the host's vnStat database.
 
@@ -1353,13 +1439,13 @@ database directory must add that directory to the unit's `ReadWritePaths`.
 
 **Do not assume an active veth can be renamed.** Linux normally rejects primary
 interface renames while a device is UP (`Device or resource busy`). Strict
-`--mode=primary` never brings interfaces down or retries with downtime.
+`renaming.mode: primary` never brings interfaces down or retries with downtime.
 Consequently, **primary mode will commonly report errors instead of renaming
 running Docker interfaces**. Primary mode is an explicit opt-in, not a
 guarantee of live renaming.
 
 For readable names without disrupting running containers, use
-`--mode=alternative`. This adds a Linux alternative name while preserving
+`renaming.mode: alternative`. This adds a Linux alternative name while preserving
 Docker's original primary name and interface index. Alternative names require
 kernel support (Linux 5.4+); names are managed directly through rtnetlink.
 Ubuntu 22.04/24.04
@@ -1387,7 +1473,7 @@ Native Docker `macvlan` networks and
 interface, for example `enp44s0.20`.
 
 Macvlan has no host-side veth peer. For these networks, the same labels and
-`--mode` setting apply to the MAC-matched macvlan interface **inside the
+`renaming.mode` setting apply to the MAC-matched macvlan interface **inside the
 container's network namespace**, not to the shared host parent. The daemon
 validates the kernel link type and parent index before changing anything.
 It never renames the host VLAN or physical interface. Primary-repair mode uses
@@ -1395,7 +1481,7 @@ alternative naming for macvlan; it does not interrupt container-side links.
 
 Primary mode attempts a primary rename without bringing the interface down.
 An UP macvlan interface can reject that rename, just like an UP veth; this is
-reported as an error, not a skipped endpoint. Use `--mode=alternative` to add
+reported as an error, not a skipped endpoint. Use `renaming.mode: alternative` to add
 the requested name while retaining `eth0` (or the existing primary name).
 Neither mode creates a host-visible per-container interface. Applications or
 DHCP clients that depend on the original interface name may be affected by a
@@ -1497,14 +1583,9 @@ CGO_ENABLED=0 go build -trimpath -o bin/veth-manager .
 
 # Enable renaming in deploy/manager.yaml before testing naming.
 # Keep orphan_cleanup.enabled false for these one-shot commands.
-# Read-only preview: no interface changes.
-sudo ./bin/veth-manager --manager-config=deploy/manager.yaml --once --dry-run
-
-# Repair actual primary names, briefly interrupting the affected host veth.
-sudo ./bin/veth-manager --manager-config=deploy/manager.yaml --once
-
-# Non-disruptive alternative naming.
-sudo ./bin/veth-manager --manager-config=deploy/manager.yaml --once --mode=alternative
+# In a separate preview manager.yaml, set operation: once, dry_run: true,
+# mapping_file: "", and renaming.mode: alternative for non-disruptive naming.
+sudo env VETH_MANAGER_CONFIG=/path/to/preview/manager.yaml ./bin/veth-manager
 ```
 
 After changing the packet parser, regenerate the checked-in object on Linux
@@ -1527,8 +1608,9 @@ alternative names, and deletion use native rtnetlink. Container namespace
 access uses `setns` on a dedicated locked OS thread only to create a netlink
 socket; the original namespace is restored before any queries or mutations.
 The daemon requires neither `ip` nor `nsenter` on the host or in containers.
-The optional vnStat and Docker startup sequencing features still invoke
-`vnstat` and `systemctl`, respectively. Kernel integration test fixtures use
+The optional vnStat integration invokes `vnstat`; GitHub deployments invoke
+the official Docker Compose plugin through `docker`. Startup ordering uses
+the Docker API only, never `systemctl`. Kernel integration test fixtures use
 `ip` and `unshare`, so those tests require iproute2 and util-linux.
 
 ## Install as a host service
@@ -1541,6 +1623,8 @@ sudo test -e /etc/veth-manager/manager.yaml ||
     sudo install -m 0644 deploy/manager.yaml /etc/veth-manager/manager.yaml
 sudo test -e /etc/veth-manager/docker.yaml ||
     sudo install -m 0644 deploy/docker.yaml /etc/veth-manager/docker.yaml
+sudo test -e /etc/veth-manager/github.yaml ||
+    sudo install -m 0600 deploy/github.yaml /etc/veth-manager/github.yaml
 # Edit manager.yaml and docker.yaml to enable the desired behaviors before starting.
 sudo install -m 0644 deploy/veth-manager.service /etc/systemd/system/veth-manager.service
 sudo systemctl daemon-reload
@@ -1548,21 +1632,9 @@ sudo systemctl enable --now veth-manager
 sudo journalctl -u veth-manager -f
 ```
 
-The supplied unit uses **primary-repair mode**. To use alternative names:
-
-```bash
-sudo systemctl edit veth-manager
-```
-
-Add this override:
-
-```ini
-[Service]
-ExecStart=
-ExecStart=/usr/sbin/veth-manager --manager-config=/etc/veth-manager/manager.yaml --mode=alternative --mapping-file=/run/veth-manager/mappings.json
-```
-
-Then run `sudo systemctl daemon-reload && sudo systemctl restart veth-manager`.
+The default YAML uses **primary-repair mode**. To use alternative names, set
+`renaming.mode: alternative` in `manager.yaml` and restart the service. No
+`ExecStart` override or worker command-line arguments are needed.
 
 The unit deliberately runs on the host as root, with bounded capabilities for
 namespace entry and link management. It does not use a privileged container,
@@ -1598,7 +1670,7 @@ Do not enable `PrivateNetwork`: that would hide the host interfaces.
   lowers verified host veths and reclaims proven disconnected DHCP names;
   other modes never lower links. Unrelated names and interfaces are not changed.
 - Logs errors as JSON to stderr/journald. Failed endpoints remain visible in
-  the mapping snapshot and are retried on later scans. `--once` exits nonzero
+  the mapping snapshot and are retried on later scans. `operation: once` exits nonzero
   for any discovery, validation, rename, verification, or output error.
 - Empty successful orphan DHCP cleanup scans do not emit log messages.
   Scans with candidates or actions still emit summaries; individual deletions,
@@ -1624,18 +1696,26 @@ Docker, Swarm overlay networking, remote Docker daemons, or Kubernetes.
 Monitoring/firewall/tc rules tied to an original primary name may need adjustment
 if a primary rename succeeds.
 
-### Flags
+### YAML configuration
 
-| Flag | Default | Description |
+The worker accepts no command-line switches, including for one-shot commands.
+The default directory is `/etc/veth-manager`; `VETH_MANAGER_CONFIG` can locate
+a different manager file and its sibling feature files. Restart to reload.
+
+| File / setting | Default | Description |
 | --- | --- | --- |
-| `--socket` | `/var/run/docker.sock` | Local Docker Unix socket |
-| `--manager-config` | `/etc/veth-manager/manager.yaml` | YAML opt-ins for renaming and periodic orphan cleanup; both disabled by default |
-| `--mode` | `primary-repair` | Naming strategy when `renaming.enabled` is true; `auto`/`alternative` avoid downtime; `primary` is strict |
-| `--vnstat` | `auto` | Detect vnStat 2.x if installed; `off` disables, or provide an executable path |
-| `--interval` | `30s` | Full scan interval, at least `1s` |
-| `--mapping-file` | disabled | Atomic JSON snapshot; parent directory must exist |
-| `--once` | false | One scan, JSON to stdout, nonzero on errors |
-| `--dry-run` | false | Plan and validate without modifying interfaces |
+| `docker.yaml` / `endpoint` | `/var/run/docker.sock` | Local Docker endpoint shared by all controllers |
+| `manager.yaml` / `operation` | `daemon` | `daemon`, `once`, `sando-sync`, `sando-dump`, or `propose-rules` |
+| `manager.yaml` / `renaming.enabled` | `false` | Enable interface name changes |
+| `manager.yaml` / `renaming.mode` | `primary-repair` | `auto`/`alternative` avoid downtime; `primary` is strict |
+| `manager.yaml` / `vnstat.enabled` | `true` | Optional reporting integration; `executable: auto` detects availability |
+| `manager.yaml` / `interval` | `30s` | Full reconciliation interval, at least `1s` |
+| `manager.yaml` / `mapping_file` | empty; packaged YAML sets `/run/veth-manager/mappings.json` | Atomic JSON output; parent must exist |
+| `manager.yaml` / `dry_run` | `false` | Plan without mutating containers/interfaces or saving successful deployments |
+| `manager.yaml` / `rule_analysis` | `since: 24h`, `sort: packets` | Log path, lookback and ranking for `operation: propose-rules` |
+| `ipfix.yaml` / `enabled` | `false` | Enable monitoring; collector and timers live in this file |
+| `firewall.yaml` / `enabled` | `false` | Enable firewall; requires enabled IPFIX |
+| `github.yaml` / `enabled` | `false` | Enable independent Compose redeployment |
 
 ### Mapping output
 
@@ -1674,13 +1754,13 @@ They do not prove live kernel/Docker behavior.
 Before enabling the service on important workloads:
 
 1. Set `renaming.enabled: true` and leave cleanup disabled in the selected
-   manager configuration. Use a disposable labeled container on a test bridge. Preview with `--once
-   --dry-run`; compare the mapping's MAC/peer/bridge against
+   manager configuration. Use a disposable labeled container on a test bridge. Preview with
+   `operation: once` and `dry_run: true`; compare the mapping's MAC/peer/bridge against
    `docker inspect` and `ip -j -d link`.
-2. Maintain a connection or ping to the container while running `--once --mode=primary`.
+2. Maintain a connection or ping while running with `operation: once` and `renaming.mode: primary`.
    On kernels that reject UP renames, expect a nonzero exit, an `error`
    mapping, the original name, and no deliberate link downtime.
-3. Run `--once --mode=alternative`. Check `ip -d link show` for the alternative
+3. Run with `operation: once` and `renaming.mode: alternative`. Check `ip -d link show` for the alternative
    name, test `ip link show dev <alternative-name>`, and verify your actual
    packet capture/monitoring tool accepts it.
 4. Run the daemon in alternative mode. Attach/detach a second bridge, restart

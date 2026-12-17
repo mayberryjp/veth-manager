@@ -30,21 +30,20 @@ Use a trusted network. UDP IPFIX is neither encrypted nor delivery-guaranteed.
 
 ## 2. Download and install the GitHub release
 
-Version `v0.1.9` includes this feature and is published at:
+This guide describes the YAML-only worker configuration in the current source.
+Use a release containing these changes, or build and install from source.
+Older releases such as `v0.1.9` use command-line configuration and are not
+compatible with the enablement steps below. Wait for the selected release
+workflow to pass and publish its `.deb` packages and `checksums.txt`.
 
-[v0.1.9 release](https://github.com/mayberryjp/veth-manager/releases/tag/v0.1.9)
-
-For any newer version, wait until its release workflow has passed and the release
-page contains the appropriate `.deb` package and `checksums.txt`. A Git tag or a
-successful branch build alone does not make packages available.
-
-Download the pinned installer, then run it only if the download succeeds:
+Download the installer, then run it only if the download succeeds. Verify the
+latest published release includes YAML-only configuration before using it:
 
 ```bash
 curl -fsSL \
-  https://raw.githubusercontent.com/mayberryjp/veth-manager/v0.1.9/install.sh \
-  -o /root/veth-manager-install-v0.1.9.sh \
-  && bash /root/veth-manager-install-v0.1.9.sh --version v0.1.9
+  https://raw.githubusercontent.com/mayberryjp/veth-manager/main/install.sh \
+  -o /root/veth-manager-install.sh \
+  && bash /root/veth-manager-install.sh
 ```
 
 The downloaded script can be reviewed before execution by running the download
@@ -88,6 +87,7 @@ Unknown fields, duplicate fields and invalid types are rejected.
 Example:
 
 ```yaml
+enabled: true
 collector: "10.0.0.50:4739"
 observation_domain_id: 1
 active_timeout: 60s
@@ -107,6 +107,7 @@ Port `4739` is an example; use the port your collector actually listens on.
 
 | Setting | Meaning |
 |---|---|
+| `enabled` | Explicitly enable monitoring; defaults to false. |
 | `collector` | Required DNS/IPv4 `host:port` or IPv6 `[address]:port`; UDP only. DNS resolves at startup. |
 | `observation_domain_id` | Use a distinct ID for each exporter host; the example uses 1. |
 | `active_timeout` | Export a segment of a continuing flow after 60 seconds. |
@@ -129,9 +130,9 @@ to the socket's path estimate, allowing for IPv4/UDP or IPv6/UDP headers.
 
 ## 4. Enable IPFIX in systemd
 
-Installing the package alone does not enable monitoring. The service needs
-`--ipfix-config=/etc/veth-manager/ipfix.yaml` and the additional capabilities and
-address families supplied by this drop-in:
+Installing the package alone does not enable monitoring. Set `enabled: true`
+in `ipfix.yaml`; the worker discovers this sibling of `manager.yaml`
+automatically. Grant the additional capabilities supplied by this drop-in:
 
 ```bash
 install -d -m 0755 /etc/systemd/system/veth-manager.service.d
@@ -146,16 +147,14 @@ The supplied contents are:
 
 ```ini
 [Service]
-ExecStart=
-ExecStart=/usr/sbin/veth-manager --mode=primary-repair --mapping-file=/run/veth-manager/mappings.json --ipfix-config=/etc/veth-manager/ipfix.yaml
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_OVERRIDE CAP_BPF CAP_PERFMON
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 ```
 
-**Preserve existing custom naming flags** when editing `ExecStart`. Review other
-drop-ins for conflicting overrides. Keep the empty `ExecStart=` before the
-replacement command. Do not add `--once`, `--dry-run` or network-namespace
-isolation: monitoring requires daemon mode in the host network namespace.
+Move custom naming settings into `manager.yaml` and remove legacy
+argument-bearing `ExecStart` overrides. The worker accepts no arguments.
+Monitoring requires `operation: daemon`, `dry_run: false` and the host network
+namespace.
 
 The supplied service retains the existing `primary-repair` renaming behavior,
 which can briefly interrupt a veth while repairing its name. IPFIX observation
@@ -172,7 +171,7 @@ systemctl show veth-manager.service \
   -p ExecStart -p CapabilityBoundingSet -p RestrictAddressFamilies
 ```
 
-Confirm that the effective command includes `--ipfix-config`, that `CAP_BPF`,
+Confirm that the effective command has no worker arguments, that `CAP_BPF`,
 `CAP_PERFMON` and `CAP_NET_ADMIN` are present, and that `AF_INET` and `AF_INET6`
 are allowed. Resolve conflicting overrides before starting.
 

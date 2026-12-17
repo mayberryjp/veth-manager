@@ -59,8 +59,9 @@ type dockerAPI interface {
 }
 
 type dockerClient struct {
-	client *http.Client
-	stream *http.Client
+	client  *http.Client
+	stream  *http.Client
+	session *dockerSession
 }
 
 func newDocker(socket string) *dockerClient {
@@ -249,6 +250,10 @@ func (d *dockerClient) readEvents(ctx context.Context, changes chan<- struct{}) 
 		return err
 	}
 	defer resp.Body.Close()
+	if d.session != nil {
+		d.session.connect()
+		defer d.session.disconnect()
+	}
 	notify(changes)
 	decoder := json.NewDecoder(resp.Body)
 	for {

@@ -9,7 +9,7 @@ StartLimitBurst=5
 [Service]
 Type=simple
 User=root
-ExecStart=/usr/sbin/veth-manager --manager-config=/etc/veth-manager/manager.yaml --mode=primary-repair --mapping-file=/run/veth-manager/mappings.json
+ExecStart=/usr/sbin/veth-manager
 Restart=on-failure
 RestartSec=5
 RuntimeDirectory=veth-manager
@@ -24,7 +24,7 @@ ProtectHome=true
 PrivateTmp=true
 # Do not enable PrivateNetwork or restrict namespace entry: setns needs host/netns access.
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_OVERRIDE
-RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 
 [Install]
 WantedBy=multi-user.target

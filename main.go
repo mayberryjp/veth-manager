@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"log/slog"
 	"net"
@@ -14,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 
@@ -106,87 +106,43 @@ func monitoredInterfaces(mappings []mapping) []flow.Interface {
 }
 
 func run(log *slog.Logger) (runErr error) {
-	socket := flag.String("socket", "/var/run/docker.sock", "Docker endpoint override: Unix socket path, unix:///path or tcp://host:port")
-	dockerPath := flag.String("docker-config", defaultDockerConfig, "Docker YAML configuration; container startup sequencing defaults to disabled")
-	mode := flag.String("mode", "primary-repair", "primary-repair (brief host-veth interruption), auto, primary or alternative")
-	vnstat := flag.String("vnstat", "auto", "auto-detect vnStat, off, or path to a vnStat 2.x executable")
-	interval := flag.Duration("interval", 30*time.Second, "full reconciliation interval (at least 1s)")
-	mappingFile := flag.String("mapping-file", "", "atomic JSON snapshot path; parent directory must exist")
-	once := flag.Bool("once", false, "reconcile once, print JSON, then exit (nonzero on errors)")
-	dryRun := flag.Bool("dry-run", false, "inspect and plan without modifying interfaces or containers")
-	ipfixConfig := flag.String("ipfix-config", "", "opt-in eBPF/IPFIX YAML configuration file (daemon mode only)")
-	firewallConfig := flag.String("firewall-config", "", "firewall YAML configuration (enabled defaults to false)")
-	managerPath := flag.String("manager-config", defaultManagerConfig, "manager YAML configuration; renaming and orphan cleanup default to disabled")
-	sandoSync := flag.Bool("sando-sync", false, "download Sando ignore list, replace generated rules, print YAML, and exit")
-	sandoDump := flag.Bool("sando-dump", false, "print saved Sando rules YAML and exit")
-	sandoDirection := flag.String("sando-direction", "", "override generated rule direction for sando-sync: ingress, egress or both")
-	propose := flag.Bool("propose-rules", false, "summarize logged firewall denies by traffic tuple and exit; does not change policy")
-	firewallLog := flag.String("firewall-log", "", "drop log to analyze (defaults to firewall-config drop_log)")
-	since := flag.String("since", "24h", "propose-rules lookback, e.g. 24h, 7d or 168h")
-	sortBy := flag.String("sort", "packets", "propose-rules ranking: packets or bytes")
-	flag.Parse()
-	if flag.NArg() != 0 {
-		return fmt.Errorf("unexpected positional arguments")
+	if len(os.Args) != 1 {
+		return fmt.Errorf("command-line arguments are no longer supported; configure manager.yaml and its sibling YAML files")
 	}
-	sandoDirectionSet := false
-	analysisOptionsSet := false
-	managerPathSet := false
-	dockerPathSet := false
-	socketSet := false
-	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "sando-direction" {
-			sandoDirectionSet = true
-		}
-		if f.Name == "firewall-log" || f.Name == "since" || f.Name == "sort" {
-			analysisOptionsSet = true
-		}
-		if f.Name == "manager-config" {
-			managerPathSet = true
-		}
-		if f.Name == "docker-config" {
-			dockerPathSet = true
-		}
-		if f.Name == "socket" {
-			socketSet = true
-		}
-	})
-	if analysisOptionsSet && !*propose {
-		return fmt.Errorf("firewall-log, since and sort require propose-rules")
+	managerPath, explicit := os.LookupEnv("VETH_MANAGER_CONFIG")
+	if !explicit {
+		managerPath = defaultManagerConfig
 	}
-	if sandoDirectionSet && (!*sandoSync || *sandoDump) {
-		return fmt.Errorf("sando-direction requires sando-sync and cannot be combined with sando-dump")
+	settings, err := loadManagerConfig(managerPath, explicit)
+	if err != nil {
+		return err
 	}
+	configDir := filepath.Dir(managerPath)
+	once := settings.Operation == "once"
+	dryRun := settings.DryRun
+	mode := settings.Renaming.Mode
+	firewallPath := filepath.Join(configDir, "firewall.yaml")
 	var firewallSettings firewall.Config
-	if *firewallConfig != "" {
-		var err error
-		firewallSettings, err = firewall.LoadConfig(*firewallConfig)
+	if _, err := os.Stat(firewallPath); !errors.Is(err, os.ErrNotExist) {
+		firewallSettings, err = firewall.LoadConfig(firewallPath)
 		if err != nil {
 			return err
 		}
 	}
-	if *propose {
-		if *sandoSync || *sandoDump || *once || *dryRun || *ipfixConfig != "" {
-			return fmt.Errorf("propose-rules cannot be combined with Sando commands, once, dry-run or ipfix-config")
-		}
-		path := *firewallLog
+	if settings.Operation == "propose-rules" {
+		path := settings.RuleAnalysis.Log
 		if path == "" {
 			path = firewallSettings.DropLog
 		}
 		if path == "" {
-			return fmt.Errorf("propose-rules requires firewall-log or firewall-config with drop_log")
+			return fmt.Errorf("propose-rules requires rule_analysis.log or firewall.yaml drop_log")
 		}
-		return proposeRules(os.Stdout, path, *since, *sortBy, time.Now())
+		return proposeRules(os.Stdout, path, settings.RuleAnalysis.Since, settings.RuleAnalysis.Sort, time.Now())
 	}
-	if *sandoSync || *sandoDump {
-		if *firewallConfig == "" || *once || *dryRun || *ipfixConfig != "" {
-			return fmt.Errorf("Sando commands require firewall-config and cannot be combined with once, dry-run or ipfix-config")
-		}
+	if settings.Operation == "sando-sync" || settings.Operation == "sando-dump" {
 		var data []byte
 		var err error
-		if *sandoSync {
-			if sandoDirectionSet {
-				firewallSettings.SandoDirection = *sandoDirection
-			}
+		if settings.Operation == "sando-sync" {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			data, err = firewall.Sync(ctx, firewallSettings, &http.Client{Timeout: 30 * time.Second,
@@ -203,31 +159,43 @@ func run(log *slog.Logger) (runErr error) {
 		_, err = os.Stdout.Write(data)
 		return err
 	}
-	settings, err := loadManagerConfig(*managerPath, managerPathSet)
-	if err != nil {
-		return err
-	}
-	if settings.OrphanCleanup.Enabled && *once {
+	if settings.OrphanCleanup.Enabled && once {
 		return fmt.Errorf("orphan_cleanup requires daemon mode for repeated observation; cannot use once")
 	}
-	dockerSettings, err := loadDockerConfig(*dockerPath, dockerPathSet)
+	dockerPath := filepath.Join(configDir, "docker.yaml")
+	dockerSettings, err := loadDockerConfig(dockerPath, false)
 	if err != nil {
 		return err
 	}
-	if dockerSettings.ControlContainerStartOrder && *once {
+	if dockerSettings.ControlContainerStartOrder && once {
 		return fmt.Errorf("control_container_start_order requires daemon mode; cannot use once")
-	}
-	if socketSet {
-		dockerSettings.Endpoint = *socket
 	}
 	docker, err := newDockerEndpoint(dockerSettings.Endpoint)
 	if err != nil {
 		return err
 	}
+	githubSettings, err := loadGitHubConfig(filepath.Join(configDir, "github.yaml"), false)
+	if err != nil {
+		return err
+	}
+	if githubSettings.Enabled && once {
+		return fmt.Errorf("GitHub redeployment requires daemon mode; cannot use once")
+	}
+	var monitoringConfig flow.Config
+	ipfixPath := filepath.Join(configDir, "ipfix.yaml")
+	if _, err := os.Stat(ipfixPath); !errors.Is(err, os.ErrNotExist) {
+		monitoringConfig, err = flow.LoadConfig(ipfixPath)
+		if err != nil {
+			return err
+		}
+	}
+	if monitoringConfig.Enabled && (once || dryRun) {
+		return fmt.Errorf("enabled IPFIX requires daemon operation without dry_run")
+	}
 	var firewallPolicy *firewall.Policy
 	if firewallSettings.Enabled {
-		if *ipfixConfig == "" || *once || *dryRun {
-			return fmt.Errorf("enabled firewall requires ipfix-config in daemon mode")
+		if !monitoringConfig.Enabled || once || dryRun {
+			return fmt.Errorf("enabled firewall requires enabled IPFIX in daemon mode")
 		}
 		var err error
 		firewallPolicy, err = firewall.LoadPolicy(firewallSettings)
@@ -235,27 +203,10 @@ func run(log *slog.Logger) (runErr error) {
 			return err
 		}
 	}
-	if *mode != "primary-repair" && *mode != "auto" && *mode != "primary" && *mode != "alternative" {
-		return fmt.Errorf("mode must be primary-repair, auto, primary or alternative")
-	}
-	if *interval < time.Second {
-		return fmt.Errorf("interval must be at least 1s")
-	}
-	var monitoringConfig flow.Config
-	if *ipfixConfig != "" {
-		if *once || *dryRun {
-			return fmt.Errorf("ipfix-config cannot be used with once or dry-run")
-		}
-		var err error
-		monitoringConfig, err = flow.LoadConfig(*ipfixConfig)
-		if err != nil {
-			return err
-		}
-	}
 	if runtime.GOOS != "linux" {
 		return fmt.Errorf("this daemon must run directly on a Linux Docker host")
 	}
-	if !*dryRun {
+	if !dryRun {
 		lock, err := net.Listen("unix", "@veth-manager-interface-owner")
 		if err != nil {
 			return fmt.Errorf("another interface manager instance may be running: %w", err)
@@ -266,7 +217,7 @@ func run(log *slog.Logger) (runErr error) {
 	defer cancel()
 	var monitoring *flow.Service
 	var flowTicks <-chan time.Time
-	if *ipfixConfig != "" {
+	if monitoringConfig.Enabled {
 		var err error
 		monitoring, err = flow.New(ctx, monitoringConfig, log)
 		if err != nil {
@@ -291,25 +242,25 @@ func run(log *slog.Logger) (runErr error) {
 			"observation_domain_id", monitoringConfig.ObservationDomainID,
 			"sampling_rate", monitoringConfig.SamplingRate, "capture_filter", monitoringConfig.CaptureFilter)
 	}
-	log.Info("manager settings", "config", *managerPath, "renaming_enabled", settings.Renaming.Enabled,
+	log.Info("manager settings", "config", managerPath, "renaming_enabled", settings.Renaming.Enabled,
 		"orphan_cleanup_enabled", settings.OrphanCleanup.Enabled)
-	if settings.Renaming.Enabled && *mode == "primary-repair" && !*dryRun {
+	if settings.Renaming.Enabled && mode == "primary-repair" && !dryRun {
 		log.Warn("controlled primary repair enabled; verified managed host veths may be briefly taken DOWN and restored UP")
 	}
-	log.Info("Docker settings", "config", *dockerPath, "endpoint", dockerSettings.Endpoint,
+	log.Info("Docker settings", "config", dockerPath, "endpoint", dockerSettings.Endpoint,
 		"control_container_start_order", dockerSettings.ControlContainerStartOrder,
 		"restart_stopped_containers", dockerSettings.RestartStoppedContainers,
 		"restart_grace_period", dockerSettings.RestartGracePeriod, "maintenance_hold", defaultDockerMaintenance,
-		"start_order", dockerSettings.order, "dry_run", *dryRun)
+		"start_order", dockerSettings.order, "dry_run", dryRun)
 	links := nativeLinks{}
-	r := reconciler{docker: docker, links: links, mode: *mode, dryRun: *dryRun, disableRenaming: !settings.Renaming.Enabled}
-	if *vnstat != "off" {
-		program := *vnstat
+	r := reconciler{docker: docker, links: links, mode: mode, dryRun: dryRun, disableRenaming: !settings.Renaming.Enabled}
+	if settings.VNStat.Enabled {
+		program := settings.VNStat.Executable
 		if program == "auto" {
 			program = "vnstat"
 		}
 		path, err := exec.LookPath(program)
-		if err != nil && *vnstat != "auto" {
+		if err != nil && settings.VNStat.Executable != "auto" {
 			return fmt.Errorf("vnStat executable is required: %w", err)
 		}
 		if err == nil {
@@ -331,29 +282,25 @@ func run(log *slog.Logger) (runErr error) {
 		if monitoring != nil {
 			outputErr = monitoring.Sync(monitoredInterfaces(result.Mappings))
 		}
-		if *mappingFile != "" {
-			outputErr = errors.Join(outputErr, writeSnapshot(*mappingFile, result))
+		if settings.MappingFile != "" {
+			outputErr = errors.Join(outputErr, writeSnapshot(settings.MappingFile, result))
 		}
-		if *once {
+		if once {
 			outputErr = errors.Join(outputErr, json.NewEncoder(os.Stdout).Encode(result))
 		}
 		return errors.Join(scanErr, outputErr)
 	}
-	if *once {
+	if once {
 		return reconcile()
 	}
 	changes := make(chan struct{}, 1)
-	starter := containerStarter{statePath: defaultDockerStartupState}
-	recovery := containerRecovery{maintenancePath: defaultDockerMaintenance}
-	if dockerSettings.ControlContainerStartOrder {
-		systemctl, err := exec.LookPath("systemctl")
-		if err != nil {
-			return fmt.Errorf("startup sequencing requires systemctl and the local docker.service: %w", err)
-		}
-		starter.invocation = func(ctx context.Context) (string, error) {
-			return dockerServiceInvocation(ctx, systemctl)
-		}
+	session, err := newDockerSession()
+	if err != nil {
+		return err
 	}
+	starter := containerStarter{statePath: defaultDockerStartupState, invocation: session.current}
+	recovery := containerRecovery{maintenancePath: defaultDockerMaintenance}
+	docker.session = session
 	go docker.watch(ctx, changes, log)
 	var cleaner *orphanCleaner
 	var cleanupTicks <-chan time.Time
@@ -381,12 +328,12 @@ func run(log *slog.Logger) (runErr error) {
 				log.Info("would delete orphan DHCP veth pair", "interface", pair.BridgeEnd.Name,
 					"peer", pair.Peer.Name, "bridge", pair.BridgeEnd.Master, "network_id", pair.NetworkID)
 			}
-			logCleanupScan(log, result, *dryRun)
+			logCleanupScan(log, result, dryRun)
 		}
 		previousCleanupError = err
 	}
 	if settings.OrphanCleanup.Enabled {
-		cleaner = &orphanCleaner{docker: docker, links: links, minAge: settings.OrphanCleanup.minAge, dryRun: *dryRun}
+		cleaner = &orphanCleaner{docker: docker, links: links, minAge: settings.OrphanCleanup.minAge, dryRun: dryRun}
 		cleanupTicker := time.NewTicker(settings.OrphanCleanup.interval)
 		defer cleanupTicker.Stop()
 		cleanupTicks = cleanupTicker.C
@@ -397,29 +344,70 @@ func run(log *slog.Logger) (runErr error) {
 	var previousError error
 	var previousStartupError error
 	var previousRecoveryError error
+	var lifecycle sync.Mutex
 	scan := func() {
-		var startupErr error
-		if dockerSettings.ControlContainerStartOrder {
-			err := starter.run(ctx, docker, dockerSettings, *dryRun, log)
-			startupErr = err
-			if err != nil && (previousStartupError == nil || err.Error() != previousStartupError.Error()) {
-				log.Error("container startup sequence failed; later starts skipped and daemon will retry", "error", err)
+		if lifecycle.TryLock() {
+			var startupErr error
+			if dockerSettings.ControlContainerStartOrder {
+				err := starter.run(ctx, docker, dockerSettings, dryRun, log)
+				startupErr = err
+				if err != nil && (previousStartupError == nil || err.Error() != previousStartupError.Error()) {
+					log.Error("container startup sequence failed; later starts skipped and daemon will retry", "error", err)
+				}
+				previousStartupError = err
 			}
-			previousStartupError = err
-		}
-		if startupErr == nil {
-			err := recovery.run(ctx, docker, dockerSettings, time.Now(), *dryRun, log)
-			if err != nil && (previousRecoveryError == nil || err.Error() != previousRecoveryError.Error()) {
-				log.Error("container recovery deferred; daemon will retry", "error", err)
+			if startupErr == nil {
+				err := recovery.run(ctx, docker, dockerSettings, time.Now(), dryRun, log)
+				if err != nil && (previousRecoveryError == nil || err.Error() != previousRecoveryError.Error()) {
+					log.Error("container recovery deferred; daemon will retry", "error", err)
+				}
+				previousRecoveryError = err
+			} else {
+				recovery.stopped = nil
 			}
-			previousRecoveryError = err
-		} else {
-			recovery.stopped = nil
+			lifecycle.Unlock()
 		}
 		previousError = logScanError(log, reconcile(), previousError)
 	}
 	scan()
-	ticker := time.NewTicker(*interval)
+	if githubSettings.Enabled {
+		deployer, err := newGitHubDeployer(githubSettings, dockerSettings.Endpoint, log)
+		if err != nil {
+			return err
+		}
+		githubCtx, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ticker := time.NewTicker(githubSettings.interval)
+			defer ticker.Stop()
+			for {
+				lifecycle.Lock()
+				err := checkDockerMaintenance(defaultDockerMaintenance)
+				if err == nil {
+					err = deployer.run(githubCtx, dryRun)
+				}
+				lifecycle.Unlock()
+				if githubCtx.Err() != nil {
+					return
+				}
+				if err != nil {
+					log.Error("GitHub Compose check failed; deployment remains pending for retry", "error", err)
+				}
+				select {
+				case <-githubCtx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
+		defer func() {
+			stop()
+			<-done
+		}()
+		log.Info("GitHub Compose redeployment enabled", "check_interval", githubSettings.interval.String())
+	}
+	ticker := time.NewTicker(settings.interval)
 	defer ticker.Stop()
 	var sandoResults <-chan sandoResult
 	if firewallSettings.SandoPoll {

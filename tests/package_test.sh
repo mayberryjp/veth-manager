@@ -33,6 +33,11 @@ for package in "${packages[@]}"; do
         <(dpkg-deb --fsys-tarfile "$package" | tar -xOf - ./etc/veth-manager/docker.yaml)
     grep -qx '/etc/veth-manager/docker.yaml' \
         <(dpkg-deb --ctrl-tarfile "$package" | tar -xOf - ./conffiles)
+    grep -qx './etc/veth-manager/github.yaml' <<< "$files"
+    diff -u deploy/github.yaml \
+        <(dpkg-deb --fsys-tarfile "$package" | tar -xOf - ./etc/veth-manager/github.yaml)
+    grep -qx '/etc/veth-manager/github.yaml' \
+        <(dpkg-deb --ctrl-tarfile "$package" | tar -xOf - ./conffiles)
     for example in ipfix.example.yaml ipfix.conf firewall.example.yaml manual.example.yaml sando.example.yaml firewall.conf; do
         grep -qx "./usr/share/doc/veth-manager/$example" <<< "$files"
         diff -u "deploy/$example" \
@@ -41,6 +46,7 @@ for package in "${packages[@]}"; do
     details=$(dpkg-deb --fsys-tarfile "$package" | tar -tvf -)
     grep -Eq '^-rwxr-xr-x .* ./usr/sbin/veth-manager$' <<< "$details"
     grep -Eq '^-rw-r--r-- .* ./usr/lib/systemd/system/veth-manager.service$' <<< "$details"
+    grep -Eq '^-rw------- .* ./etc/veth-manager/github.yaml$' <<< "$details"
     diff -u deploy/veth-manager.service \
         <(dpkg-deb --fsys-tarfile "$package" | tar -xOf - ./usr/lib/systemd/system/veth-manager.service)
     for entry in postinst prerm postrm; do

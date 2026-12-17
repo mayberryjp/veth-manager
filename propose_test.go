@@ -23,44 +23,44 @@ func TestProposeRulesCLI(t *testing.T) {
 	if err := os.WriteFile(config, []byte("drop_log: drops.log\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	runCLI := func(args ...string) (string, error) {
+	managerPath := filepath.Join(dir, "manager.yaml")
+	runCLI := func(text string) (string, error) {
 		t.Helper()
-		cmd := exec.Command(os.Args[0], append([]string{"-test.run=^TestSandoSyncCLIHelper$", "--"}, args...)...)
-		cmd.Env = append(os.Environ(), "VETH_SANDO_CLI_TEST=1")
+		if err := os.WriteFile(managerPath, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(os.Args[0], "-test.run=^TestSandoSyncCLIHelper$", "--")
+		cmd.Env = append(os.Environ(), "VETH_SANDO_CLI_TEST=1", "VETH_MANAGER_CONFIG="+managerPath)
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
 	for _, tc := range []struct {
-		args    []string
+		config  string
 		packets string
 	}{
-		{[]string{"--propose-rules", "--firewall-log=" + path}, "1"},
-		{[]string{"--propose-rules", "--firewall-config=" + config, "--since=7d", "--sort=bytes"}, "2"},
-		{[]string{"--propose-rules", "--firewall-config=" + config, "--firewall-log=" + path, "--since=168h"}, "2"},
+		{"operation: propose-rules\nrule_analysis:\n  log: '" + path + "'\n", "1"},
+		{"operation: propose-rules\nrule_analysis:\n  since: 7d\n  sort: bytes\n", "2"},
+		{"operation: propose-rules\nrule_analysis:\n  log: '" + path + "'\n  since: 168h\n", "2"},
 	} {
-		out, err := runCLI(tc.args...)
+		out, err := runCLI(tc.config)
 		lines := strings.Split(strings.TrimSpace(out), "\n")
 		if err != nil || len(lines) != 2 || strings.Fields(lines[1])[0] != tc.packets {
-			t.Fatalf("CLI %v: %q %v", tc.args, out, err)
+			t.Fatalf("configuration %s: %q %v", tc.config, out, err)
 		}
 		if !strings.HasSuffix(lines[0], "LAST_SEEN") ||
 			!strings.HasSuffix(lines[1], "60 minutes ago") {
 			t.Fatalf("CLI missing last seen timestamp: %q", out)
 		}
 	}
-	for _, args := range [][]string{
-		{"--propose-rules"},
-		{"--since=7d"},
-		{"--propose-rules", "--firewall-log=" + path, "--since=0d"},
-		{"--propose-rules", "--firewall-log=" + path, "--sort=invalid"},
-		{"--propose-rules", "--firewall-log=" + path, "--sando-sync"},
-		{"--propose-rules", "--firewall-log=" + path, "--once"},
-		{"--propose-rules", "--firewall-log=" + path, "--dry-run"},
-		{"--propose-rules", "--firewall-log=" + path, "--ipfix-config=missing.yaml"},
-		{"--propose-rules", "--firewall-log=" + filepath.Join(dir, "missing.log")},
+	for _, text := range []string{
+		"operation: invalid\n",
+		"operation: propose-rules\ndry_run: true\n",
+		"operation: propose-rules\nrule_analysis:\n  since: 0d\n",
+		"operation: propose-rules\nrule_analysis:\n  sort: invalid\n",
+		"operation: propose-rules\nrule_analysis:\n  log: '" + filepath.Join(dir, "missing.log") + "'\n",
 	} {
-		if out, err := runCLI(args...); err == nil || strings.Contains(out, "PACKETS") {
-			t.Fatalf("invalid CLI %v: %q %v", args, out, err)
+		if out, err := runCLI(text); err == nil || strings.Contains(out, "PACKETS") {
+			t.Fatalf("invalid configuration %s: %q %v", text, out, err)
 		}
 	}
 }

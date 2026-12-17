@@ -1,0 +1,434 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type githubState struct {
+	Identity string `json:"identity"`
+	Hash     string `json:"hash"`
+	Revision string `json:"revision"`
+}
+
+type githubDeployer struct {
+	settings githubConfig
+	endpoint string
+	log      *slog.Logger
+	client   *http.Client
+	apiBase  string
+	mu       sync.Mutex
+	apply    func(context.Context, githubProject, string) error
+	save     func(string, githubState) error
+	cleanup  func(string) error
+}
+
+var githubRevision = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
+var githubDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func newGitHubDeployer(settings githubConfig, endpoint string, log *slog.Logger) (*githubDeployer, error) {
+	if err := settings.validate(); err != nil {
+		return nil, err
+	}
+	endpoint, err := githubDockerHost(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	if settings.stateDir == "" {
+		settings.stateDir = defaultGitHubStateDir
+	}
+	settings.stateDir, err = filepath.Abs(settings.stateDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve GitHub state directory failed")
+	}
+	if strings.ContainsAny(settings.DockerExecutable, `/\`) && !filepath.IsAbs(settings.DockerExecutable) {
+		settings.DockerExecutable, err = filepath.Abs(settings.DockerExecutable)
+		if err != nil {
+			return nil, fmt.Errorf("resolve GitHub Docker executable failed")
+		}
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+	d := &githubDeployer{settings: settings, endpoint: endpoint, log: log,
+		client: &http.Client{Timeout: 2 * time.Minute}, apiBase: "https://api.github.com",
+		cleanup: os.RemoveAll}
+	d.apply = d.applyCompose
+	d.save = func(filename string, state githubState) error {
+		return saveGitHubStateLogged(filename, state, d.log)
+	}
+	return d, nil
+}
+
+func githubDockerHost(value string) (string, error) {
+	if strings.HasPrefix(value, "/") {
+		value = "unix://" + value
+	}
+	host, err := url.Parse(value)
+	if err == nil && host.User == nil && host.RawQuery == "" && host.Fragment == "" {
+		switch host.Scheme {
+		case "unix":
+			if host.Host == "" && strings.HasPrefix(host.Path, "/") && host.Path != "/" {
+				return value, nil
+			}
+		case "tcp":
+			name, port, splitErr := net.SplitHostPort(host.Host)
+			number, portErr := strconv.Atoi(port)
+			if splitErr == nil && portErr == nil && name != "" && number >= 1 && number <= 65535 && host.Path == "" {
+				return value, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("GitHub Docker endpoint must be an absolute Unix socket path, unix:///path, or tcp://host:port")
+}
+
+func (d *githubDeployer) request(ctx context.Context, route string) (*http.Response, error) {
+	base, err := url.Parse(d.apiBase)
+	if err != nil || base.Host == "" || base.User != nil ||
+		(base.Scheme != "https" && base.Scheme != "http") {
+		return nil, fmt.Errorf("invalid GitHub API origin")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(d.apiBase, "/")+route, nil)
+	if err != nil {
+		return nil, fmt.Errorf("construct GitHub API request failed")
+	}
+	req.Header.Set("Authorization", "Bearer "+d.settings.APIToken)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "veth-manager")
+	client := *d.client
+	if client.Timeout <= 0 || client.Timeout > 2*time.Minute {
+		client.Timeout = 2 * time.Minute
+	}
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if len(via) >= 5 || next.URL.User != nil ||
+			(next.URL.Scheme != "https" && next.URL.Scheme != "http") ||
+			(base.Scheme == "https" && next.URL.Scheme != "https") {
+			return fmt.Errorf("GitHub redirect refused")
+		}
+		// Go's default redirect policy trusts subdomains. Tokens here are
+		// authorized only for this exact API origin, never codeload or a CDN.
+		next.Header.Del("Authorization")
+		if next.URL.Scheme == base.Scheme && strings.EqualFold(next.URL.Host, base.Host) {
+			next.Header.Set("Authorization", "Bearer "+d.settings.APIToken)
+		}
+		return nil
+	}
+	response, err := client.Do(req)
+	if err != nil {
+		// URLs, response bodies, and transport error strings can contain secrets.
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("GitHub API request failed")
+	}
+	if response.StatusCode != http.StatusOK {
+		response.Body.Close()
+		return nil, fmt.Errorf("GitHub API returned HTTP %d", response.StatusCode)
+	}
+	return response, nil
+}
+
+func (d *githubDeployer) revision(ctx context.Context, project githubProject) (string, error) {
+	response, err := d.request(ctx, "/repos/"+project.Repository+"/commits/"+url.PathEscape(project.Ref))
+	if err != nil {
+		return "", err
+	}
+	defer response.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
+	if err != nil || len(data) > 1<<20 {
+		return "", fmt.Errorf("invalid or oversized GitHub commit response")
+	}
+	var commit struct {
+		SHA string `json:"sha"`
+	}
+	if json.Unmarshal(data, &commit) != nil || !githubRevision.MatchString(commit.SHA) {
+		return "", fmt.Errorf("GitHub commit response has an invalid revision")
+	}
+	return commit.SHA, nil
+}
+
+func (d *githubDeployer) identity(project githubProject) string {
+	data, _ := json.Marshal(struct {
+		Project  githubProject
+		Endpoint string
+	}{project, d.endpoint})
+	hash := sha256.Sum256(data)
+	return hex.EncodeToString(hash[:])
+}
+
+func readGitHubState(filename string) (*githubState, error) {
+	file, err := os.Open(filename)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read GitHub deployment state failed")
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, 4097))
+	if err != nil || len(data) > 4096 {
+		return nil, fmt.Errorf("invalid GitHub deployment state")
+	}
+	var state githubState
+	if json.Unmarshal(data, &state) != nil || !githubDigest.MatchString(state.Identity) ||
+		!githubDigest.MatchString(state.Hash) || !githubRevision.MatchString(state.Revision) {
+		return nil, fmt.Errorf("invalid GitHub deployment state")
+	}
+	return &state, nil
+}
+
+func saveGitHubState(filename string, state githubState) error {
+	return saveGitHubStateLogged(filename, state, slog.Default())
+}
+
+func saveGitHubStateLogged(filename string, state githubState, log *slog.Logger) error {
+	data, err := json.Marshal(state)
+	if err != nil {
+		return fmt.Errorf("encode GitHub state failed")
+	}
+	file, err := os.CreateTemp(filepath.Dir(filename), ".state-*")
+	if err != nil {
+		return fmt.Errorf("create GitHub state failed")
+	}
+	defer func() {
+		if err := os.Remove(file.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Warn("GitHub temporary state cleanup failed")
+		}
+	}()
+	err = file.Chmod(0600)
+	if err == nil {
+		_, err = file.Write(data)
+	}
+	if err == nil {
+		err = file.Sync()
+	}
+	closeErr := file.Close()
+	if err != nil || closeErr != nil {
+		return fmt.Errorf("write GitHub state failed")
+	}
+	if err := os.Rename(file.Name(), filename); err != nil {
+		return fmt.Errorf("replace GitHub state failed")
+	}
+	// Linux is the deployment platform. Sync the directory entry as well as
+	// the file before allowing Docker mutations after a pending-marker write.
+	if runtime.GOOS == "linux" {
+		directory, err := os.Open(filepath.Dir(filename))
+		if err != nil {
+			return fmt.Errorf("open GitHub state directory for synchronization failed")
+		}
+		syncErr := directory.Sync()
+		closeErr := directory.Close()
+		if syncErr != nil || closeErr != nil {
+			return fmt.Errorf("synchronize GitHub state directory failed")
+		}
+	}
+	return nil
+}
+
+func githubFileHash(filename string) (string, error) {
+	file, err := os.Open(filename)
+	if err != nil {
+		return "", fmt.Errorf("open watched GitHub Compose file failed")
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("watched GitHub Compose file must be regular")
+	}
+	hash := sha256.New()
+	if _, err := io.Copy(hash, io.LimitReader(file, githubMaxExtractedBytes+1)); err != nil {
+		return "", fmt.Errorf("hash watched GitHub Compose file failed")
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// run performs one check. The caller owns polling and cancellation; it does not
+// depend on container recovery, service invocation state, or flow processing.
+func (d *githubDeployer) run(ctx context.Context, dryRun bool) error {
+	if !d.settings.Enabled {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var failures []error
+	for _, project := range d.settings.Projects {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		check, cancel := context.WithTimeout(ctx, d.settings.timeout)
+		err := d.checkProject(check, project, dryRun)
+		cancel()
+		if err != nil {
+			failures = append(failures, fmt.Errorf("GitHub project %s: %w", project.Name, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (d *githubDeployer) checkProject(ctx context.Context, project githubProject, dryRun bool) error {
+	identity := d.identity(project)
+	statePath := filepath.Join(d.settings.stateDir, identity+".json")
+	pendingPath := filepath.Join(d.settings.stateDir, identity+".pending")
+	state, err := readGitHubState(statePath)
+	if err != nil {
+		return err
+	}
+	pending, err := readGitHubState(pendingPath)
+	if err != nil {
+		return err
+	}
+	if pending != nil && pending.Identity != identity {
+		return fmt.Errorf("GitHub pending deployment identity does not match project")
+	}
+	revision, err := d.revision(ctx, project)
+	if err != nil {
+		return err
+	}
+	if pending == nil && state != nil && state.Identity == identity && state.Revision == revision {
+		return nil
+	}
+	// A dry run may read GitHub but must not deploy or create persistent files.
+	// The archive is streamed into a private staging directory only for real runs.
+	if dryRun {
+		d.log.Info("GitHub revision requires content check", "project", project.Name, "dry_run", true)
+		return nil
+	}
+	parent := filepath.Join(d.settings.stateDir, "workspaces", identity)
+	if err := os.MkdirAll(parent, 0700); err != nil {
+		return fmt.Errorf("create GitHub workspace failed")
+	}
+	stage, err := os.MkdirTemp(parent, ".fetch-")
+	if err != nil {
+		return fmt.Errorf("create GitHub staging directory failed")
+	}
+	defer func() {
+		if err := d.cleanup(stage); err != nil {
+			// Filesystem errors can include repository-controlled filenames.
+			d.log.Warn("GitHub staging cleanup failed", "project", project.Name)
+		}
+	}()
+	response, err := d.request(ctx, "/repos/"+project.Repository+"/tarball/"+revision)
+	if err != nil {
+		return err
+	}
+	err = extractGitHubArchive(response.Body, stage)
+	response.Body.Close()
+	if err != nil {
+		return err
+	}
+	hash, err := githubFileHash(filepath.Join(stage, filepath.FromSlash(project.ComposeFile)))
+	if err != nil {
+		return err
+	}
+	if pending == nil && state != nil && state.Identity == identity && state.Hash == hash {
+		return nil
+	}
+	// A snapshot can itself be a bind-mount source for a non-root container.
+	// Its private ancestors protect host access; its repository root needs the
+	// same ordinary directory permissions as the extracted subdirectories.
+	if err := os.Chmod(stage, 0755); err != nil {
+		return fmt.Errorf("set GitHub snapshot directory permissions failed")
+	}
+	snapshot := filepath.Join(parent, revision)
+	if _, err := os.Stat(snapshot); err == nil {
+		existing, err := githubFileHash(filepath.Join(snapshot, filepath.FromSlash(project.ComposeFile)))
+		if err != nil || existing != hash {
+			return fmt.Errorf("existing immutable GitHub snapshot does not match revision")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect GitHub snapshot failed")
+	} else if err := os.Rename(stage, snapshot); err != nil {
+		return fmt.Errorf("finalize immutable GitHub snapshot failed")
+	}
+	// Never remove finalized snapshots, even on failure: a partial Compose up
+	// or a failed state write may already have containers bind-mounting them.
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// A failed up may already have changed Docker. Persist this before invoking
+	// Compose so a later source revert cannot incorrectly reuse the last success.
+	next := githubState{Identity: identity, Hash: hash, Revision: revision}
+	if err := saveGitHubStateLogged(pendingPath, next, d.log); err != nil {
+		return fmt.Errorf("mark GitHub deployment pending: %w", err)
+	}
+	if err := d.apply(ctx, project, snapshot); err != nil {
+		return err
+	}
+	if err := d.save(statePath, next); err != nil {
+		return err
+	}
+	if err := os.Remove(pendingPath); err != nil {
+		return fmt.Errorf("clear GitHub pending deployment failed")
+	}
+	d.log.Info("GitHub Compose deployment applied", "project", project.Name, "revision", revision)
+	return nil
+}
+
+func githubDockerEnvironment(environ []string) []string {
+	result := make([]string, 0, len(environ))
+	for _, value := range environ {
+		name, _, _ := strings.Cut(value, "=")
+		name = strings.ToUpper(name)
+		if !strings.HasPrefix(name, "COMPOSE_") && !strings.HasPrefix(name, "DOCKER_") {
+			result = append(result, value)
+		}
+	}
+	return result
+}
+
+func (d *githubDeployer) applyCompose(ctx context.Context, project githubProject, snapshot string) error {
+	configDir := filepath.Join(d.settings.stateDir, "docker-config")
+	if err := os.MkdirAll(configDir, 0700); err != nil {
+		return fmt.Errorf("create pinned Docker client config directory failed")
+	}
+	composePath := filepath.Join(snapshot, filepath.FromSlash(project.ComposeFile))
+	composeDir := filepath.Dir(composePath)
+	base := []string{"--config", configDir, "--host", d.endpoint, "compose",
+		"--project-name", project.Name, "--project-directory", composeDir,
+		"--file", composePath}
+	// The official Docker CLI and its Compose plugin are optional runtime
+	// dependencies, needed only when GitHub deployment is enabled.
+	for _, action := range [][]string{
+		{"config", "--quiet"},
+		{"up", "--detach", "--force-recreate", "--pull", "always", "--build", "--wait", "--wait-timeout", "120"},
+	} {
+		args := append(append([]string(nil), base...), action...)
+		command := exec.CommandContext(ctx, d.settings.DockerExecutable, args...)
+		command.Dir = composeDir
+		command.Env = githubDockerEnvironment(os.Environ())
+		// Compose output can include interpolated secrets. Discard rather than
+		// buffering it, logging it, or embedding it in an error.
+		command.Stdout = io.Discard
+		command.Stderr = io.Discard
+		if err := command.Run(); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			var exit *exec.ExitError
+			if errors.As(err, &exit) {
+				return fmt.Errorf("Docker Compose %s failed (exit code %d; output suppressed)", action[0], exit.ExitCode())
+			}
+			return fmt.Errorf("Docker Compose %s could not start (output suppressed)", action[0])
+		}
+	}
+	return nil
+}

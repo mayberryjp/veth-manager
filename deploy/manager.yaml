@@ -1,8 +1,25 @@
-# Restart veth-manager after editing. Both mutations require explicit opt-in.
+# Restart veth-manager after editing. All worker configuration is YAML-based.
+operation: daemon
+dry_run: false
+interval: 30s
+mapping_file: /run/veth-manager/mappings.json
+
 renaming:
   enabled: false
+  mode: primary-repair
+
+# auto detects the executable; enabled: false prevents all vnStat command calls.
+vnstat:
+  enabled: true
+  executable: auto
 
 orphan_cleanup:
   enabled: false
   interval: 5m
   min_age: 10m
+
+# Used only with operation: propose-rules. Empty log uses firewall.yaml drop_log.
+rule_analysis:
+  log: ""
+  since: 24h
+  sort: packets

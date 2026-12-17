@@ -1,3 +1,4 @@
+enabled: false
 collector: "192.0.2.10:4739"
 observation_domain_id: 1
 active_timeout: 60s

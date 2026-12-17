@@ -433,16 +433,18 @@ func testPeriodicCleanupDaemon(t *testing.T, ctx context.Context, backend native
 		}
 	}()
 	config := filepath.Join(dir, "manager.yaml")
-	if err := os.WriteFile(config, []byte("renaming:\n  enabled: false\norphan_cleanup:\n  enabled: true\n  interval: 1s\n  min_age: 1s\n"), 0600); err != nil {
+	if err := os.WriteFile(config, []byte("interval: 1s\nvnstat:\n  enabled: false\nrenaming:\n  enabled: false\norphan_cleanup:\n  enabled: true\n  interval: 1s\n  min_age: 1s\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "docker.yaml"), []byte("endpoint: '"+socket+"'\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	binary, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	child := exec.CommandContext(ctx, binary, "-test.run=^TestSandoSyncCLIHelper$", "--",
-		"--socket="+socket, "--manager-config="+config, "--vnstat=off", "--interval=1s")
-	child.Env = append(os.Environ(), "VETH_SANDO_CLI_TEST=1")
+	child := exec.CommandContext(ctx, binary, "-test.run=^TestSandoSyncCLIHelper$", "--")
+	child.Env = append(os.Environ(), "VETH_SANDO_CLI_TEST=1", "VETH_MANAGER_CONFIG="+config)
 	var output bytes.Buffer
 	child.Stdout, child.Stderr = &output, &output
 	if err := child.Start(); err != nil {

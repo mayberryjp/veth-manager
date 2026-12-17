@@ -1,0 +1,21 @@
+# Independent of Docker startup ordering and stopped-container recovery.
+enabled: false
+
+# GitHub API token with read access to repository contents; never an SSH key.
+api_token: ""
+check_interval: 5m
+deployment_timeout: 10m
+
+# Requires the official Docker CLI with the Docker Compose plugin.
+docker_executable: docker
+
+# The first check deploys. Later deployments require changed compose_file
+# contents, except retries/repairs of pending deployments. Unrelated commits skip.
+# Relative env_file, build, and config paths use the full repository snapshot.
+# Compose resolves relative inputs from the directory containing compose_file.
+# Symlinks and submodule contents are not supported.
+projects: []
+#  - name: example
+#    repository: owner/repo
+#    ref: main
+#    compose_file: compose.yaml

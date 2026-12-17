@@ -15,6 +15,7 @@ import (
 )
 
 type Config struct {
+	Enabled                     bool   `yaml:"enabled"`
 	Collector                   string `yaml:"collector"`
 	ObservationDomainID         uint32 `yaml:"observation_domain_id"`
 	ActiveTimeout               string `yaml:"active_timeout"`
@@ -69,6 +70,8 @@ func readConfig(r io.Reader) (Config, error) {
 		key, value := root.Content[i], root.Content[i+1]
 		tag := "!!str"
 		switch key.Value {
+		case "enabled":
+			tag = "!!bool"
 		case "observation_domain_id", "max_flows_per_veth", "sampling_rate", "max_message_size", "template_refresh_packets":
 			tag = "!!int"
 		case "collector", "active_timeout", "idle_timeout", "poll_interval", "template_refresh", "capture_filter":
@@ -81,6 +84,9 @@ func readConfig(r io.Reader) (Config, error) {
 	}
 	if err := root.Decode(&c); err != nil {
 		return c, fmt.Errorf("IPFIX configuration: %w", err)
+	}
+	if !c.Enabled && c.Collector == "" {
+		return c, nil
 	}
 	host, port, err := net.SplitHostPort(c.Collector)
 	if err != nil || host == "" || port == "" {

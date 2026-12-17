@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 )
 
 type dockerStartupAPI interface {
@@ -30,6 +29,7 @@ type startupTarget struct {
 }
 
 type dockerStartupState struct {
+	// Keep the existing on-disk field name; it now identifies an API connection session.
 	InvocationID string          `json:"invocation_id"`
 	Pending      []startupTarget `json:"pending"`
 	Completed    bool            `json:"completed"`
@@ -46,39 +46,6 @@ type containerStarter struct {
 func validInvocationID(id string) bool {
 	decoded, err := hex.DecodeString(id)
 	return err == nil && len(decoded) == 16 && id != strings.Repeat("0", 32)
-}
-
-func parseDockerInvocation(output string) (string, error) {
-	properties := make(map[string]string)
-	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
-		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
-		if !ok || (key != "ActiveState" && key != "InvocationID") {
-			return "", fmt.Errorf("unexpected Docker service property %q", line)
-		}
-		if _, exists := properties[key]; exists {
-			return "", fmt.Errorf("duplicate Docker service property %q", key)
-		}
-		properties[key] = value
-	}
-	if state := properties["ActiveState"]; state != "active" && state != "reloading" {
-		return "", fmt.Errorf("Docker service is not active (state %q); startup sequence will wait", state)
-	}
-	id := properties["InvocationID"]
-	if !validInvocationID(id) {
-		return "", fmt.Errorf("Docker service returned an invalid InvocationID")
-	}
-	return id, nil
-}
-
-func dockerServiceInvocation(ctx context.Context, systemctl string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	output, err := command(ctx, systemctl, "--no-pager", "show", "docker.service",
-		"--property=ActiveState", "--property=InvocationID")
-	if err != nil {
-		return "", fmt.Errorf("read local Docker service invocation: %w", err)
-	}
-	return parseDockerInvocation(string(output))
 }
 
 func loadDockerStartupState(path string) (*dockerStartupState, error) {
@@ -133,7 +100,7 @@ func (s *containerStarter) checkInvocation(ctx context.Context, expected string)
 		return err
 	}
 	if current != expected {
-		return fmt.Errorf("Docker service changed invocation during startup; deferring remaining starts")
+		return fmt.Errorf("Docker connection session changed during startup; deferring remaining starts")
 	}
 	return nil
 }
@@ -150,7 +117,7 @@ func (s *containerStarter) run(ctx context.Context, docker dockerStartupAPI, set
 		return err
 	}
 	if !validInvocationID(id) {
-		return fmt.Errorf("invalid Docker service InvocationID")
+		return fmt.Errorf("invalid Docker connection session ID")
 	}
 	if !s.loaded {
 		s.state, err = loadDockerStartupState(s.statePath)
@@ -225,7 +192,7 @@ func (s *containerStarter) run(ctx context.Context, docker dockerStartupAPI, set
 		}
 	}
 	if !dryRun {
-		log.Info("Docker startup sequence completed", "invocation_id", id)
+		log.Info("Docker startup sequence completed", "connection_session_id", id)
 	}
 	return nil
 }

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -31,7 +30,6 @@ func TestSandoSyncCLIHelper(t *testing.T) {
 			break
 		}
 	}
-	flag.CommandLine = flag.NewFlagSet("sando-cli", flag.ContinueOnError)
 	if err := run(slog.New(slog.NewTextHandler(os.Stderr, nil))); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -47,12 +45,12 @@ func TestManagerCLIRejectsInvalidConfigurationAndOneShotCleanup(t *testing.T) {
 		{"renaming:\n  enabled: 'true'\n", "must have type"},
 		{"orphan_cleanup:\n  enabled: true\n", "requires daemon mode"},
 	} {
-		if err := os.WriteFile(path, []byte(tc.text), 0600); err != nil {
+		if err := os.WriteFile(path, []byte("operation: once\n"+tc.text), 0600); err != nil {
 			t.Fatal(err)
 		}
 
-		cmd := exec.Command(os.Args[0], "-test.run=^TestSandoSyncCLIHelper$", "--", "--manager-config="+path, "--once")
-		cmd.Env = append(os.Environ(), "VETH_SANDO_CLI_TEST=1")
+		cmd := exec.Command(os.Args[0], "-test.run=^TestSandoSyncCLIHelper$", "--")
+		cmd.Env = append(os.Environ(), "VETH_SANDO_CLI_TEST=1", "VETH_MANAGER_CONFIG="+path)
 		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), tc.want) {
 			t.Fatalf("manager CLI validation: %s %v", out, err)
 		}
@@ -61,8 +59,8 @@ func TestManagerCLIRejectsInvalidConfigurationAndOneShotCleanup(t *testing.T) {
 
 func TestDockerCLIRejectsInvalidConfigurationAndOneShotStartup(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "docker.yaml")
-	managerPath := filepath.Join(t.TempDir(), "manager.yaml")
-	if err := os.WriteFile(managerPath, []byte("renaming: {}\n"), 0600); err != nil {
+	managerPath := filepath.Join(filepath.Dir(path), "manager.yaml")
+	if err := os.WriteFile(managerPath, []byte("operation: once\nrenaming: {}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -77,16 +75,15 @@ func TestDockerCLIRejectsInvalidConfigurationAndOneShotStartup(t *testing.T) {
 		if err := os.WriteFile(path, []byte(tc.text), 0600); err != nil {
 			t.Fatal(err)
 		}
-		cmd := exec.Command(os.Args[0], "-test.run=^TestSandoSyncCLIHelper$", "--",
-			"--manager-config="+managerPath, "--docker-config="+path, "--once")
-		cmd.Env = append(os.Environ(), "VETH_SANDO_CLI_TEST=1")
+		cmd := exec.Command(os.Args[0], "-test.run=^TestSandoSyncCLIHelper$", "--")
+		cmd.Env = append(os.Environ(), "VETH_SANDO_CLI_TEST=1", "VETH_MANAGER_CONFIG="+managerPath)
 		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), tc.want) {
 			t.Fatalf("Docker CLI validation: %s %v", out, err)
 		}
 	}
 }
 
-func TestSandoSyncDirectionOverrideCLI(t *testing.T) {
+func TestSandoSyncDirectionFromYAML(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "firewall.yaml")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -101,26 +98,27 @@ func TestSandoSyncDirectionOverrideCLI(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "manual.yaml"), []byte("rules: []\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	managerPath := filepath.Join(dir, "manager.yaml")
+	if err := os.WriteFile(managerPath, []byte("operation: sando-sync\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	runCLI := func(args ...string) ([]byte, error) {
 		t.Helper()
-		cmd := exec.Command(os.Args[0], append([]string{"-test.run=^TestSandoSyncCLIHelper$", "--", "--firewall-config=" + configPath}, args...)...)
-		cmd.Env = append(os.Environ(), "VETH_SANDO_CLI_TEST=1")
+		cmd := exec.Command(os.Args[0], append([]string{"-test.run=^TestSandoSyncCLIHelper$", "--"}, args...)...)
+		cmd.Env = append(os.Environ(), "VETH_SANDO_CLI_TEST=1", "VETH_MANAGER_CONFIG="+managerPath)
 		return cmd.CombinedOutput()
 	}
-	for _, tc := range []struct {
-		args []string
-		want string
-	}{
-		{[]string{"--sando-sync"}, "egress"},
-		{[]string{"--sando-sync", "--sando-direction=ingress"}, "ingress"},
-		{[]string{"--sando-sync", "--sando-direction=both"}, "both"},
-	} {
-		out, err := runCLI(tc.args...)
+	for _, direction := range []string{"egress", "ingress", "both"} {
+		text := strings.Replace(config, "sando_direction: egress", "sando_direction: "+direction, 1)
+		if err := os.WriteFile(configPath, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := runCLI()
 		if err != nil {
 			t.Fatalf("sync: %s %v", out, err)
 		}
 		var file firewall.RuleFile
-		if err := yaml.Unmarshal(out, &file); err != nil || len(file.Rules) != 1 || file.Rules[0].Direction != tc.want {
+		if err := yaml.Unmarshal(out, &file); err != nil || len(file.Rules) != 1 || file.Rules[0].Direction != direction {
 			t.Fatalf("override: %s %v", out, err)
 		}
 		saved, err := os.ReadFile(filepath.Join(dir, "sando.yaml"))
@@ -132,23 +130,23 @@ func TestSandoSyncDirectionOverrideCLI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, args := range [][]string{
-		{"--sando-sync", "--sando-direction=outbound"},
-		{"--sando-sync", "--sando-direction="},
-		{"--sando-dump", "--sando-direction=ingress"},
-		{"--sando-direction=ingress"},
-	} {
-		if out, err := runCLI(args...); err == nil || !strings.Contains(string(out), "direction") {
-			t.Fatalf("invalid override: %s %v", out, err)
-		}
+	invalidConfig := strings.Replace(config, "sando_direction: egress", "sando_direction: outbound", 1)
+	if err := os.WriteFile(configPath, []byte(invalidConfig), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runCLI(); err == nil || !strings.Contains(string(out), "direction") {
+		t.Fatalf("invalid direction: %s %v", out, err)
+	}
+	if out, err := runCLI("--sando-sync"); err == nil || !strings.Contains(string(out), "command-line arguments") {
+		t.Fatalf("legacy switch accepted: %s %v", out, err)
 	}
 	after, err := os.ReadFile(filepath.Join(dir, "sando.yaml"))
 	if err != nil || string(before) != string(after) {
 		t.Fatal("failed override replaced policy")
 	}
 	savedConfig, err := os.ReadFile(configPath)
-	if err != nil || string(savedConfig) != config {
-		t.Fatal("override changed config defaults")
+	if err != nil || string(savedConfig) != invalidConfig {
+		t.Fatal("worker changed configuration")
 	}
 }
 
