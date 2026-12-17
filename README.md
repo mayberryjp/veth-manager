@@ -698,6 +698,10 @@ kernel exclusion cannot diverge from the export destination.
   timestamps. Packet timestamps use the monotonic clock translated against
   the startup wall clock. Generic active/idle timers are unchanged; there
   are no protocol-specific timers.
+  While live meter events remain buffered, expiration follows processed
+  packet timestamps instead of the current clock so partial reads do not
+  split continuous flows. Current-clock expiration resumes once drained;
+  removal and shutdown still force-flush within their existing budgets.
 - UDP IPFIX version 10 messages use network byte order, distinct IPv4/IPv6
   template IDs (256/257), zero Set padding, and sequence numbers counting
   **Data Records**, not templates or datagrams. Both templates are sent in a
@@ -817,7 +821,7 @@ audit_mode: false
 enforcement_direction: both
 permit_all_icmp: true
 manual_rules: manual.yaml
-sando_rules: sando.yaml
+sando_rules: /var/lib/veth-manager/sando.yaml
 sando_endpoint: "http://192.0.2.10:8000"
 sando_direction: both
 sando_assignment: endpoint
@@ -829,6 +833,10 @@ drop_http_token: "" # Optional bearer token; protect this YAML with mode 0600.
 ```
 
 Rule/log paths are relative to this configuration file unless absolute.
+Keep generated Sando policy in `/var/lib/veth-manager`, made writable by the
+unit's `StateDirectory=veth-manager` even with `ProtectSystem=strict`.
+Keep administrator configuration and manual rules under read-only
+`/etc/veth-manager`; do not make that directory writable for polling.
 `enabled` defaults to false, `permit_all_icmp` defaults to true (IPv4 ICMP and
 ICMPv6), and `sando_direction` defaults to `both`. The three paths are required
 when enabled. Unknown/duplicate keys, nulls, aliases, invalid rules and multiple
@@ -1092,6 +1100,11 @@ Run `sudo env VETH_MANAGER_CONFIG=/path/to/sync/manager.yaml veth-manager`
 to fetch, validate, save and print generated YAML. This works with firewalling
 disabled. Use `operation: sando-dump` to print saved rules without contacting
 Sando. Resolve relative rule paths relative to that firewall configuration.
+Set the sync configuration's `sando_rules` to the same absolute state path as
+the daemon. Before standalone initial sync, create the directory with
+`sudo install -d -m 0700 /var/lib/veth-manager`; systemd creates it only when
+starting the service. Sync needs an existing manual rule file, but can create
+the generated policy file itself.
 
 Without polling, sync is explicit only: no startup or periodic downloads. HTTP errors, invalid
 responses, duplicate IDs, responses exceeding 4 MiB and file-write failures exit
@@ -1149,6 +1162,8 @@ retry failed applications (including on 304). The saved file can therefore be
 ahead of a failed veth's active policy until retry succeeds. A successful empty
 list removes imported rules and revokes state only on affected veths.
 Policy swaps are atomic **per veth**, not across all veths simultaneously.
+Drop-log overflow, read errors and write failures are reported but do not block
+validated policy replacements or permission removals.
 Drop events retain their generation: very late events from older tables are
 identified by generation/rule index rather than attributed to a different rule.
 This is not a general configuration/file watcher: restart after editing
@@ -1268,7 +1283,7 @@ The first occurrence of a drop pattern is queued immediately. New patterns
 collected in one interface poll are queued together for bulk requests, not
 sent as one request per unique flow. A request may mix different patterns.
 Known patterns
-are kept in memory until restart, matching interface, action, direction,
+are kept in a bounded in-memory cache, matching interface, action, direction,
 source/destination IPs, destination port, protocol, TCP flags, rule, reason
 and policy generation. Source port and packet size do not distinguish patterns.
 Subsequent occurrences are buffered as individual events with their original
@@ -1277,6 +1292,32 @@ current buffer is moved to the delivery queue and cleared; known patterns
 remain. Each hourly upload contains only that window's occurrences, never
 cumulative historical counts. Separate windows are not combined in a request.
 Failed deliveries remain queued independently of the next hour's buffer.
+At 80% of either queue budget below, buffered occurrences are sent early to
+the HTTP receiver instead of waiting for the hour. A window may therefore
+arrive in multiple batches, still without mixing separate windows.
+
+The firewall YAML accepts these positive integer limits (shown with defaults):
+
+```yaml
+drop_http_max_bytes: 67108864 # 64 MiB of encoded JSON payloads.
+drop_http_max_events: 65536  # Buffered + pending, including in-flight retries.
+drop_http_max_patterns: 65536
+```
+
+The byte and event budgets are shared by buffered and pending deliveries;
+moving events into the delivery queue does not free capacity. Successful
+delivery or permanent rejection releases that capacity. If the receiver
+cannot keep up and either hard cap is reached, incoming events are discarded
+(drop-newest), preserving queued events and retry identities. An individual
+event larger than the byte budget is also discarded. These losses are reported
+through the existing cumulative `discarded_events` errors in daemon polling
+and shutdown; local logging and firewall enforcement are unaffected.
+The pattern cache evicts the oldest learned pattern when full, without
+discarding any queued events. An evicted pattern's next occurrence is treated
+as new and sent immediately. Limits apply across all interfaces using the
+exporter. The byte limit covers payloads, not total process RSS: queue metadata,
+the bounded pattern cache, and bounded request construction add overhead.
+Restart the daemon after changing these limits.
 
 Requests contain 1-500 events and at most 2 MiB of JSON. `204 No Content`
 acknowledges the entire batch; the receiver should reject invalid batches
@@ -1299,9 +1340,8 @@ queries when the receiver closes connections. It retains IPv4/IPv6 support,
 the original HTTP Host header and HTTPS certificate hostname verification.
 New connections refresh expired results; existing keep-alive connections can
 remain in use. Canceled lookups are not cached. Known patterns, buffered events
-and pending deliveries are held only in memory without a capacity limit.
-Busy firewalls or prolonged receiver outages can therefore consume substantial
-memory. Oversized events and permanent rejections are reported with
+and pending deliveries are held only in memory within the limits above.
+Budget overflow, oversized events and permanent rejections are reported with
 a cumulative discarded-event count. Shutdown also queues the current partial
 hour and attempts to drain within the service's existing 2-second shutdown
 budget, reporting pending events it cannot deliver.
@@ -1352,10 +1392,37 @@ not just veth-manager, and does not set a permanent limit. Configure
 Install the four supplied firewall examples from `/usr/share/doc/veth-manager/`
 (or `deploy/` for source installs): `firewall.example.yaml` as
 `/etc/veth-manager/firewall.yaml`, `manual.example.yaml` as `manual.yaml`,
-`sando.example.yaml` as `sando.yaml`, and `firewall.conf` as
+`sando.example.yaml` as `/var/lib/veth-manager/sando.yaml` **only if there is no
+saved policy**, and `firewall.conf` as
 `/etc/systemd/system/veth-manager.service.d/firewall.conf`. **Replace/remove the
 previous `ipfix.conf` drop-in**. Remove legacy argument-bearing `ExecStart`
-overrides. Set your collector and Sando endpoint, sync and inspect the policy,
+overrides.
+
+For initial setup or migration from the old relative `sando_rules: sando.yaml`,
+stop the daemon before copying policy or changing paths. Create the state
+directory and preserve an existing generated policy instead of replacing it
+with the empty example (use `deploy/sando.example.yaml` for source installs):
+
+```bash
+sudo systemctl stop veth-manager.service;
+sudo install -d -m 0700 /var/lib/veth-manager;
+if sudo test -e /var/lib/veth-manager/sando.yaml; then
+    echo "Keeping existing /var/lib/veth-manager/sando.yaml";
+elif sudo test -f /etc/veth-manager/sando.yaml; then
+    sudo cp -p /etc/veth-manager/sando.yaml /var/lib/veth-manager/sando.yaml;
+else
+    sudo install -m 0644 /usr/share/doc/veth-manager/sando.example.yaml /var/lib/veth-manager/sando.yaml;
+fi
+```
+
+Set `sando_rules: /var/lib/veth-manager/sando.yaml` in both the daemon and any
+separate sync configuration. For a custom old path, copy from that resolved
+path instead. If both old and new files exist, compare them before proceeding;
+the commands keep the state-directory copy and leave the old file untouched.
+Do not overwrite existing administrator settings or manual rules with examples.
+Package upgrades do not rewrite your existing firewall configuration.
+
+Set your collector and Sando endpoint, sync and inspect the policy,
 then explicitly set `enabled: true`, run `systemctl daemon-reload`, and restart.
 Keep naming settings in `manager.yaml`. For a custom log directory, also configure
 systemd `ReadWritePaths`; the base unit uses `ProtectSystem=strict`.

@@ -30,6 +30,8 @@ jobs:
         run: |
           go test -c -o "$RUNNER_TEMP/flow.test" ./internal/flow
           sudo unshare --net env FLOW_INTEGRATION=1 "$RUNNER_TEMP/flow.test" -test.run '^TestKernel' -test.v
+      - name: Test Sando updates in an isolated systemd filesystem sandbox
+        run: sudo bash tests/sando_sandbox_test.sh "$RUNNER_TEMP/flow.test"
       - name: Test interface repair and orphan cleanup in isolated network namespaces
         run: |
           go test -c -o "$RUNNER_TEMP/veth-manager.test" .

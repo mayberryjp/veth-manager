@@ -59,6 +59,15 @@ func waitDropHTTP(t *testing.T, e *dropHTTPExporter, predicate func(int, uint64,
 	}
 }
 
+func testDropHTTPQueue() *dropHTTPExporter {
+	return &dropHTTPExporter{
+		wake: make(chan struct{}, 1), known: make(map[dropPattern]struct{}),
+		nextFlush: time.Now().Add(time.Hour),
+		maxBytes:  firewall.DefaultDropHTTPMaxBytes, maxEvents: firewall.DefaultDropHTTPMaxEvents,
+		maxPatterns: firewall.DefaultDropHTTPMaxPatterns,
+	}
+}
+
 func TestDropHTTPDNSCacheAcrossConnections(t *testing.T) {
 	for _, secure := range []bool{false, true} {
 		t.Run("tls="+strconv.FormatBool(secure), func(t *testing.T) {
@@ -645,27 +654,257 @@ func TestDropHTTPTokenAndDisabledExporter(t *testing.T) {
 	}
 }
 
-func TestDropHTTPQueueHasNoMemoryCap(t *testing.T) {
-	e := &dropHTTPExporter{wake: make(chan struct{}, 1)}
-	events := make([][]byte, 30)
-	for i := range events {
-		events[i] = []byte(`{"padding":"` + strings.Repeat("x", 200000) + `"}`)
+func TestDropHTTPSharedBudgetAndRecovery(t *testing.T) {
+	for _, budget := range []string{"bytes", "events"} {
+		t.Run(budget, func(t *testing.T) {
+			e := testDropHTTPQueue()
+			event := encodedDrop{event: []byte(`{"event_id":"retained"}`)}
+			if budget == "bytes" {
+				e.maxBytes = 5 * len(event.event)
+			} else {
+				e.maxEvents = 5
+			}
+			e.recordEvents([]encodedDrop{event, event, event})
+			if len(e.pending) != 1 || len(e.buffered) != 2 {
+				t.Fatal("buffer flushed before the pressure threshold")
+			}
+			inFlight, _ := e.batch(500)
+			repeats := make([]encodedDrop, 10000)
+			for i := range repeats {
+				repeats[i] = event
+			}
+			e.recordEvents(repeats)
+			if len(e.pending) != 5 || len(e.buffered) != 0 || e.queuedBytes != 5*len(event.event) || e.lost != 9998 {
+				t.Fatalf("shared budget not enforced: pending=%d buffered=%d bytes=%d lost=%d", len(e.pending), len(e.buffered), e.queuedBytes, e.lost)
+			}
+			if got, _ := e.batch(500); !reflect.DeepEqual(got, inFlight) {
+				t.Fatal("pressure changed the in-flight batch or mixed window groups")
+			}
+			if err := e.status(); err == nil || !strings.Contains(err.Error(), "discarded_events=9998") ||
+				!strings.Contains(err.Error(), "overflow_policy=drop-newest") {
+				t.Fatalf("overflow was not explicitly reported: %v", err)
+			}
+			e.complete(inFlight, nil)
+			buffered, _ := e.batch(500)
+			if len(buffered) != 4 {
+				t.Fatalf("early flush lost accepted repeats: %d", len(buffered))
+			}
+			e.complete(buffered, errors.New("permanent rejection"))
+			if e.queuedBytes != 0 || e.lost != 10002 {
+				t.Fatalf("completion did not release the budget or report rejection: bytes=%d lost=%d", e.queuedBytes, e.lost)
+			}
+			e.recordEvents([]encodedDrop{event})
+			e.flushDueLocked(e.nextFlush)
+			recovered, _ := e.batch(500)
+			if len(recovered) != 1 || e.queuedBytes != len(event.event) {
+				t.Fatal("delivery did not recover after capacity was released")
+			}
+			e.complete(recovered, nil)
+			if e.queuedBytes != 0 {
+				t.Fatal("hourly flush double-counted the accepted event")
+			}
+		})
 	}
-	e.enqueue(events)
-	if len(e.pending) != 30 || e.lost != 0 {
-		t.Fatalf("events discarded by old byte cap: pending=%d lost=%d", len(e.pending), e.lost)
+}
+
+func TestDropHTTPBudgetDuringReceiverOutage(t *testing.T) {
+	requests := make(chan []byte, 3)
+	release := make(chan struct{})
+	var attempts atomic.Int32
+	e := testDropHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		requests <- body
+		if attempts.Add(1) == 1 {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	e.mu.Lock()
+	e.maxEvents = 5
+	e.mu.Unlock()
+	receive := func() []byte {
+		t.Helper()
+		select {
+		case body := <-requests:
+			return body
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing HTTP request")
+			return nil
+		}
 	}
-	if err := e.status(); err != nil {
-		t.Fatalf("uncapped queue reported loss: %v", err)
+	e.recordEvents([]encodedDrop{{event: []byte(`{"event_id":"first"}`)}})
+	first := receive()
+	repeats := make([]encodedDrop, 10000)
+	for i := range repeats {
+		repeats[i].event = []byte(`{"event_id":"repeat-` + strconv.Itoa(i) + `"}`)
+	}
+	e.recordEvents(repeats)
+	e.mu.Lock()
+	pending, buffered, lost := len(e.pending), len(e.buffered), e.lost
+	e.mu.Unlock()
+	close(release)
+	if pending != 5 || buffered != 0 || lost != 9996 {
+		t.Fatalf("outage exceeded the budget or silently lost events: pending=%d buffered=%d lost=%d", pending, buffered, lost)
+	}
+	if retry := receive(); !bytes.Equal(first, retry) {
+		t.Fatalf("overflow changed the retry body: first=%s retry=%s", first, retry)
+	}
+	var envelope struct {
+		Events []json.RawMessage `json:"events"`
+	}
+	if err := json.Unmarshal(receive(), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if len(envelope.Events) != 4 {
+		t.Fatalf("accepted repeats were lost: %d", len(envelope.Events))
+	}
+	for i, event := range envelope.Events {
+		if !bytes.Equal(event, repeats[i].event) {
+			t.Fatalf("overflow did not preserve the oldest queued events: %s", event)
+		}
+	}
+	waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool {
+		return pending == 0 && lost == 9996 && err == nil
+	})
+	e.mu.Lock()
+	queuedBytes := e.queuedBytes
+	e.mu.Unlock()
+	if queuedBytes != 0 {
+		t.Fatalf("recovered receiver did not release capacity: %d bytes", queuedBytes)
+	}
+	if err := e.status(); err == nil || !strings.Contains(err.Error(), "discarded_events=9996") {
+		t.Fatalf("recovery hid overflow loss: %v", err)
+	}
+}
+
+func TestDropHTTPEarlyFlushToHealthyReceiver(t *testing.T) {
+	for _, budget := range []string{"bytes", "events"} {
+		t.Run(budget, func(t *testing.T) {
+			requests := make(chan [][]byte, 1)
+			e := testDropHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+				var envelope struct {
+					Events []json.RawMessage `json:"events"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&envelope); err != nil {
+					t.Error(err)
+				}
+				events := make([][]byte, len(envelope.Events))
+				for i, event := range envelope.Events {
+					events[i] = event
+				}
+				requests <- events
+				w.WriteHeader(http.StatusNoContent)
+			})
+			event := encodedDrop{event: []byte(`{"event_id":"original","timestamp":"2026-12-17T00:00:00Z"}`)}
+			e.mu.Lock()
+			if budget == "bytes" {
+				e.maxBytes = 5 * len(event.event)
+			} else {
+				e.maxEvents = 5
+			}
+			nextFlush := e.nextFlush
+			e.mu.Unlock()
+			checkRequest := func(count int) {
+				t.Helper()
+				select {
+				case events := <-requests:
+					if len(events) != count {
+						t.Fatalf("expected %d events, got %d", count, len(events))
+					}
+					for _, got := range events {
+						if !bytes.Equal(got, event.event) {
+							t.Fatalf("early flush changed the encoded event: %s", got)
+						}
+					}
+				case <-time.After(time.Second):
+					t.Fatal("buffer was not sent near the memory budget")
+				}
+				waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool {
+					return pending == 0 && lost == 0 && err == nil
+				})
+			}
+			e.recordEvents([]encodedDrop{event})
+			checkRequest(1)
+			for i := 0; i < 100; i++ {
+				e.recordEvents([]encodedDrop{event, event, event, event})
+				checkRequest(4)
+			}
+			e.mu.Lock()
+			queuedBytes, buffered, sameHour := e.queuedBytes, len(e.buffered), e.nextFlush.Equal(nextFlush)
+			e.mu.Unlock()
+			if queuedBytes != 0 || buffered != 0 || !sameHour {
+				t.Fatalf("early flush retained payloads or moved the hourly deadline: bytes=%d buffered=%d sameHour=%v", queuedBytes, buffered, sameHour)
+			}
+			e.recordEvents([]encodedDrop{event})
+			if err := e.close(time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			checkRequest(1)
+		})
+	}
+}
+
+func TestDropHTTPPatternCacheEvictsOldest(t *testing.T) {
+	e := testDropHTTPQueue()
+	e.maxPatterns = 2
+	for i := 0; i < 1000; i++ {
+		pattern := dropPattern{generation: uint32(i)}
+		event := encodedDrop{event: []byte(`{}`), pattern: pattern}
+		e.recordEvents([]encodedDrop{event, event})
+		if len(e.known) > 2 || len(e.knownOrder) > 2 || len(e.pending) != 1 || len(e.buffered) != 1 || e.lost != 0 {
+			t.Fatalf("pattern churn exceeded the cache or lost events: known=%d order=%d pending=%d buffered=%d lost=%d",
+				len(e.known), len(e.knownOrder), len(e.pending), len(e.buffered), e.lost)
+		}
+		e.flushBufferedLocked()
+		for len(e.pending) > 0 {
+			batch, _ := e.batch(500)
+			e.complete(batch, nil)
+		}
+	}
+	if _, ok := e.known[dropPattern{generation: 997}]; ok {
+		t.Fatal("oldest pattern was not evicted")
+	}
+	if _, ok := e.known[dropPattern{generation: 998}]; !ok {
+		t.Fatal("cache eviction did not preserve the next oldest pattern")
+	}
+	e.recordEvents([]encodedDrop{{event: []byte(`{}`), pattern: dropPattern{generation: 997}}})
+	if len(e.pending) != 1 || len(e.buffered) != 0 || e.lost != 0 {
+		t.Fatal("evicted pattern was not relearned and sent immediately")
+	}
+}
+
+func TestDropHTTPBudgetDoesNotLearnRejectedPatterns(t *testing.T) {
+	e := testDropHTTPQueue()
+	e.maxBytes = len(`{}`)
+	rejected := encodedDrop{event: []byte(`{"too":"large"}`), pattern: dropPattern{generation: 1}}
+	e.recordEvents([]encodedDrop{rejected})
+	if len(e.known) != 0 || e.queuedBytes != 0 || e.lost != 1 {
+		t.Fatal("over-budget event consumed capacity or learned a pattern")
+	}
+	e.enqueue([][]byte{[]byte(`{}`), []byte(`{}`)})
+	if len(e.pending) != 1 || e.queuedBytes != 2 || e.lost != 2 {
+		t.Fatal("direct enqueue bypassed the byte budget")
+	}
+	e.stopping = true
+	e.recordEvents([]encodedDrop{{event: []byte(`{}`)}})
+	if e.lost != 3 || !strings.Contains(e.status().Error(), "shutting down") {
+		t.Fatal("shutdown admission failure was hidden")
 	}
 }
 
 func TestDropHTTPHourlyOccurrences(t *testing.T) {
 	start := time.Now()
-	e := &dropHTTPExporter{
-		wake: make(chan struct{}, 1), known: make(map[dropPattern]struct{}),
-		nextFlush: start.Add(time.Hour),
-	}
+	e := testDropHTTPQueue()
+	e.nextFlush = start.Add(time.Hour)
 	iface := Interface{Name: "veth_app"}
 	drop := Drop{Key: Key{Family: 4, Protocol: 6, SourcePort: 1234, DestinationPort: 443},
 		Direction: 1, TCPFlags: 2, Octets: 60}
@@ -722,10 +961,7 @@ func TestDropHTTPHourlyOccurrences(t *testing.T) {
 	if len(e.pending) != 0 {
 		t.Fatal("empty hour replayed previous occurrences")
 	}
-	restarted := &dropHTTPExporter{
-		wake: make(chan struct{}, 1), known: make(map[dropPattern]struct{}),
-		nextFlush: time.Now().Add(time.Hour),
-	}
+	restarted := testDropHTTPQueue()
 	restarted.record("host", iface, drop, start, details)
 	if len(restarted.pending) != 1 {
 		t.Fatal("restart did not relearn first occurrence")
@@ -831,7 +1067,7 @@ func TestDropHTTPWorkerFlushesHourAndPartialShutdown(t *testing.T) {
 }
 
 func TestDropHTTPExactBodyLimit(t *testing.T) {
-	e := &dropHTTPExporter{wake: make(chan struct{}, 1)}
+	e := testDropHTTPQueue()
 	size := (2 << 20) - len(dropHTTPPrefix) - len(dropHTTPSuffix)
 	event := []byte(`{"padding":"` + strings.Repeat("x", size-len(`{"padding":""}`)) + `"}`)
 	e.enqueue([][]byte{event, append(append([]byte(nil), event...), ' ')})

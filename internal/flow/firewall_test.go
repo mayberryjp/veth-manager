@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -165,6 +167,89 @@ func TestReloadFirewallUpdatesOnlyChangedVethsAndRetries(t *testing.T) {
 	}
 	if saves != before || len(first.updates) != 2 || len(second.updates) != 1 {
 		t.Fatal("invalid reload saved or applied a partial policy")
+	}
+}
+
+func TestReloadFirewallRevokesRulesDespiteDropLoggingLoss(t *testing.T) {
+	s, _, _, _, _ := testService(t)
+	makePolicy := func(rules []firewall.Rule) *firewall.Policy {
+		t.Helper()
+		kernel, err := firewall.Compile(rules)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &firewall.Policy{Config: firewall.Config{Enabled: true}, Rules: rules, Kernel: kernel, Generation: 1}
+	}
+	rules := []firewall.Rule{
+		{ID: "allow-a", Direction: "both", Action: "allow", Source: "*", Destination: "*", Protocol: "udp", DestinationPort: "1001"},
+		{ID: "allow-b", Direction: "both", Action: "allow", Source: "*", Destination: "*", Protocol: "udp", DestinationPort: "1002"},
+		{ID: "allow-c", Direction: "both", Action: "allow", Source: "*", Destination: "*", Protocol: "udp", DestinationPort: "1003"},
+		{ID: "deny", Direction: "both", Action: "deny", Source: "*", Destination: "*", Protocol: "udp"},
+	}
+	s.options.firewall = makePolicy(rules)
+	path := filepath.Join(t.TempDir(), "drops.log")
+	log, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	s.dropLog = log
+	lossErr := errors.New("firewall drop log incomplete: ring_buffer_drops_lost=1")
+	updateErr := errors.New("kernel blocked")
+	m := &dropEventMeter{err: lossErr}
+	o := s.interfaces[7]
+	o.meter, o.firewall = m, s.options.firewall
+	drop := func(p *firewall.Policy) Drop {
+		return Drop{Generation: p.Generation, Rule: uint32(len(p.Rules)), Direction: 1, Reason: 1}
+	}
+	saves := 0
+	save := func() error { saves++; return nil }
+	for i := 1; i <= 3; i++ {
+		next := makePolicy(rules[i:])
+		before := o.firewall
+		if i == 1 {
+			m.updateErr = updateErr
+			m.drops = []Drop{drop(before)}
+			n, err := s.ReloadFirewall(next, save)
+			if n != 0 || !errors.Is(err, lossErr) || !errors.Is(err, updateErr) {
+				t.Fatalf("failed replacement: updated=%d error=%v", n, err)
+			}
+			if o.firewall != before || o.previousFirewall != nil || len(m.updates) != 0 {
+				t.Fatal("failed replacement advanced policy or generation")
+			}
+			m.updateErr = nil
+		}
+		m.drops = []Drop{drop(before)}
+		if o.previousFirewall != nil {
+			m.drops = append(m.drops, drop(o.previousFirewall))
+		}
+		if i == 3 {
+			m.err = nil
+		}
+		n, err := s.ReloadFirewall(next, save)
+		if n != 1 || (i < 3 && !errors.Is(err, lossErr)) || (i == 3 && err != nil) {
+			t.Fatalf("reload %d: updated=%d error=%v", i, n, err)
+		}
+		if i < 3 && !strings.Contains(err.Error(), "drain firewall veth_app before reload") {
+			t.Fatalf("missing logging error context: %v", err)
+		}
+		if len(m.updates) != i || len(m.updates[i-1].Kernel) != len(rules)-i ||
+			o.firewall != m.updates[i-1] || o.firewall.Generation != uint32(i+1) || o.previousFirewall != before {
+			t.Fatalf("reload %d did not revoke rules and advance generation", i)
+		}
+	}
+	if n, err := s.ReloadFirewall(makePolicy(rules[3:]), save); n != 0 || err != nil || len(m.updates) != 3 {
+		t.Fatalf("quiet retry reset policy: updated=%d error=%v", n, err)
+	}
+	if saves != 5 {
+		t.Fatalf("policy persistence skipped: saves=%d", saves)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(data), `RULE="deny"`) != 6 || strings.Count(string(data), "\n") != 6 {
+		t.Fatalf("drops lost or attributed to the wrong generation: %s", data)
 	}
 }
 

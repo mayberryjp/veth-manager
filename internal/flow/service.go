@@ -190,7 +190,8 @@ func (s *Service) ingest(o *observed, deadline time.Time) error {
 		o.table.add(p)
 	}
 	mono, err := s.clock()
-	if err == nil {
+	// Live backlogs expire at packet time above until the reader is drained.
+	if err == nil && (o.retiring || !o.meter.Buffered()) {
 		force := uint8(0)
 		if o.retiring {
 			force = 4

@@ -148,6 +148,35 @@ func TestDropHTTPDestination(t *testing.T) {
 	}
 }
 
+func TestDropHTTPBudgets(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "firewall.yaml")
+	for _, tc := range []struct {
+		content                 string
+		bytes, events, patterns int
+	}{
+		{"{}", 64 << 20, 65536, 65536},
+		{"drop_http_max_bytes: 4096\ndrop_http_max_events: 8\ndrop_http_max_patterns: 3\n", 4096, 8, 3},
+	} {
+		if err := os.WriteFile(path, []byte(tc.content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := LoadConfig(path)
+		if err != nil || c.DropHTTPMaxBytes != tc.bytes || c.DropHTTPMaxEvents != tc.events || c.DropHTTPMaxPatterns != tc.patterns {
+			t.Fatalf("budgets not loaded: %+v %v", c, err)
+		}
+	}
+	for _, key := range []string{"drop_http_max_bytes", "drop_http_max_events", "drop_http_max_patterns"} {
+		for _, value := range []string{"0", "-1", "1.5", `"4"`, "true", "null", "[]", "99999999999999999999999999"} {
+			if err := os.WriteFile(path, []byte(key+": "+value+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadConfig(path); err == nil {
+				t.Fatalf("accepted invalid budget: %s: %s", key, value)
+			}
+		}
+	}
+}
+
 func TestSandoSyncPreservesSemanticsAndManualPrecedence(t *testing.T) {
 	c := fixture(t)
 	manual := "rules:\n  - id: manual-deny\n    direction: ingress\n    action: deny\n    source: '*'\n    destination: '*'\n    protocol: tcp\n    destination_port: '443'\n"

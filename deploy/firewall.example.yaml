@@ -7,7 +7,8 @@ audit_mode: false
 enforcement_direction: both
 permit_all_icmp: true
 manual_rules: manual.yaml
-sando_rules: sando.yaml
+# Generated policy must remain writable under ProtectSystem=strict.
+sando_rules: /var/lib/veth-manager/sando.yaml
 # Base URL: sync requests GET /api/ignorelist. Set your actual Sando host/port.
 sando_endpoint: "http://192.0.2.10:8000"
 sando_direction: both
@@ -25,3 +26,10 @@ drop_http_url: ""
 # Optional bearer token; empty omits Authorization.
 # Protect this configuration with mode 0600; never put the token in the URL.
 drop_http_token: ""
+# Shared JSON-payload and event-count limits for buffered + pending deliveries.
+# At 80% of either limit, flush repeats early to the HTTP receiver.
+# At the hard cap, discard incoming events and report cumulative delivery loss.
+drop_http_max_bytes: 67108864
+drop_http_max_events: 65536
+# Evict the oldest learned pattern when full; its next event is sent immediately.
+drop_http_max_patterns: 65536

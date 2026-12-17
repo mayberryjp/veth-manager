@@ -1,2 +1,3 @@
+# Bootstrap /var/lib/veth-manager/sando.yaml only if no saved policy exists.
 # Replaced by operation: sando-sync or polling; keep manual rules in manual.yaml.
 rules: []

@@ -97,6 +97,7 @@ func equalFirewall(a, b *firewall.Policy) bool {
 // ReloadFirewall is serialized with Sync and Poll by the daemon. Validate all
 // endpoints before persisting, then replace only changed tables in place.
 // Kernel failures are per-veth; successful replacements are retained on retry.
+// Drop logging errors are reported but must not block policy replacement.
 func (s *Service) ReloadFirewall(p *firewall.Policy, save func() error) (int, error) {
 	if s.options.firewall == nil || p.Config != s.options.firewall.Config {
 		return 0, fmt.Errorf("live reload requires an enabled firewall with unchanged configuration")
@@ -149,7 +150,6 @@ func (s *Service) ReloadFirewall(p *firewall.Policy, save func() error) (int, er
 		o := s.interfaces[index]
 		if err := s.logDrops(o); err != nil {
 			errs = append(errs, fmt.Errorf("drain firewall %s before reload: %w", o.iface.Name, err))
-			continue
 		}
 		if err := o.meter.(firewallMeter).UpdateFirewall(next); err != nil {
 			errs = append(errs, fmt.Errorf("reload firewall %s: %w", o.iface.Name, err))

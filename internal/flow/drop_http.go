@@ -86,17 +86,21 @@ type dropHTTPExporter struct {
 	wake       chan struct{}
 	done       chan struct{}
 
-	mu        sync.Mutex
-	pending   [][]byte
-	windows   []uint64
-	buffered  [][]byte
-	known     map[dropPattern]struct{}
-	window    uint64
-	nextFlush time.Time
-	stopping  bool
-	lastErr   error
-	lost      uint64
-	lossErr   error
+	mu                               sync.Mutex
+	pending                          [][]byte
+	windows                          []uint64
+	buffered                         [][]byte
+	known                            map[dropPattern]struct{}
+	knownOrder                       []dropPattern
+	knownNext                        int
+	maxBytes, maxEvents, maxPatterns int
+	queuedBytes                      int
+	window                           uint64
+	nextFlush                        time.Time
+	stopping                         bool
+	lastErr                          error
+	lost                             uint64
+	lossErr                          error
 }
 
 type dropPattern struct {
@@ -192,6 +196,18 @@ func newDropHTTPExporter(c firewall.Config) (*dropHTTPExporter, error) {
 	if c.DropHTTPURL == "" {
 		return nil, nil
 	}
+	if c.DropHTTPMaxBytes == 0 {
+		c.DropHTTPMaxBytes = firewall.DefaultDropHTTPMaxBytes
+	}
+	if c.DropHTTPMaxEvents == 0 {
+		c.DropHTTPMaxEvents = firewall.DefaultDropHTTPMaxEvents
+	}
+	if c.DropHTTPMaxPatterns == 0 {
+		c.DropHTTPMaxPatterns = firewall.DefaultDropHTTPMaxPatterns
+	}
+	if c.DropHTTPMaxBytes < 0 || c.DropHTTPMaxEvents < 0 || c.DropHTTPMaxPatterns < 0 {
+		return nil, fmt.Errorf("drop_http_max_bytes, drop_http_max_events and drop_http_max_patterns must be positive integers")
+	}
 	token := c.DropHTTPToken
 	if token != "" {
 		if strings.IndexFunc(token, func(r rune) bool {
@@ -205,6 +221,7 @@ func newDropHTTPExporter(c firewall.Config) (*dropHTTPExporter, error) {
 	e := &dropHTTPExporter{
 		url: c.DropHTTPURL, token: token, wake: make(chan struct{}, 1), done: make(chan struct{}),
 		known: make(map[dropPattern]struct{}), nextFlush: time.Now().Add(time.Hour),
+		maxBytes: c.DropHTTPMaxBytes, maxEvents: c.DropHTTPMaxEvents, maxPatterns: c.DropHTTPMaxPatterns,
 		client: &http.Client{
 			Timeout: 5 * time.Second,
 			Transport: &http.Transport{
@@ -244,21 +261,30 @@ func (e *dropHTTPExporter) enqueue(events [][]byte) {
 
 func (e *dropHTTPExporter) enqueueLocked(events [][]byte, window uint64) {
 	for _, event := range events {
-		var err error
-		switch {
-		case e.stopping:
-			err = fmt.Errorf("HTTP firewall drop exporter is shutting down")
-		case len(event)+len(dropHTTPPrefix)+len(dropHTTPSuffix) > dropHTTPBodyLimit:
-			err = fmt.Errorf("HTTP firewall drop event exceeds 2 MiB request limit")
+		if e.admitLocked(event) {
+			e.pending = append(e.pending, event)
+			e.windows = append(e.windows, window)
 		}
-		if err != nil {
-			e.lost++
-			e.lossErr = err
-			continue
-		}
-		e.pending = append(e.pending, event)
-		e.windows = append(e.windows, window)
 	}
+}
+
+func (e *dropHTTPExporter) admitLocked(event []byte) bool {
+	var err error
+	switch {
+	case e.stopping:
+		err = fmt.Errorf("HTTP firewall drop exporter is shutting down")
+	case len(event)+len(dropHTTPPrefix)+len(dropHTTPSuffix) > dropHTTPBodyLimit:
+		err = fmt.Errorf("HTTP firewall drop event exceeds 2 MiB request limit")
+	case len(e.pending)+len(e.buffered) >= e.maxEvents || len(event) > e.maxBytes-e.queuedBytes:
+		err = fmt.Errorf("HTTP firewall drop memory budget exceeded: drop_http_max_bytes=%d drop_http_max_events=%d; overflow_policy=drop-newest", e.maxBytes, e.maxEvents)
+	}
+	if err != nil {
+		e.lost++
+		e.lossErr = err
+		return false
+	}
+	e.queuedBytes += len(event)
+	return true
 }
 
 func (e *dropHTTPExporter) flushBufferedLocked() {
@@ -266,7 +292,10 @@ func (e *dropHTTPExporter) flushBufferedLocked() {
 		return
 	}
 	e.window++
-	e.enqueueLocked(e.buffered, e.window)
+	for _, event := range e.buffered {
+		e.pending = append(e.pending, event)
+		e.windows = append(e.windows, e.window)
+	}
 	e.buffered = nil
 }
 
@@ -304,16 +333,28 @@ func (e *dropHTTPExporter) recordEvents(events []encodedDrop) {
 	e.mu.Lock()
 	e.flushDueLocked(time.Now())
 	for _, drop := range events {
+		if !e.admitLocked(drop.event) {
+			continue
+		}
 		_, known := e.known[drop.pattern]
-		if e.stopping || len(drop.event)+len(dropHTTPPrefix)+len(dropHTTPSuffix) > dropHTTPBodyLimit || !known {
-			before := len(e.pending)
-			e.enqueueLocked([][]byte{drop.event}, 0)
-			if len(e.pending) > before {
-				e.known[drop.pattern] = struct{}{}
+		if !known {
+			e.pending = append(e.pending, drop.event)
+			e.windows = append(e.windows, 0)
+			if len(e.knownOrder) < e.maxPatterns {
+				e.knownOrder = append(e.knownOrder, drop.pattern)
+			} else {
+				delete(e.known, e.knownOrder[e.knownNext])
+				e.knownOrder[e.knownNext] = drop.pattern
+				e.knownNext = (e.knownNext + 1) % e.maxPatterns
 			}
+			e.known[drop.pattern] = struct{}{}
 		} else {
 			e.buffered = append(e.buffered, drop.event)
 		}
+	}
+	if e.queuedBytes >= e.maxBytes-e.maxBytes/5 ||
+		len(e.pending)+len(e.buffered) >= e.maxEvents-e.maxEvents/5 {
+		e.flushBufferedLocked()
 	}
 	e.mu.Unlock()
 	e.notify()
@@ -341,6 +382,7 @@ func (e *dropHTTPExporter) complete(batch [][]byte, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for i := range batch {
+		e.queuedBytes -= len(e.pending[i])
 		e.pending[i] = nil
 	}
 	e.pending = e.pending[len(batch):]

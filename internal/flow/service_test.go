@@ -175,6 +175,82 @@ func TestServiceExpirationAndReclamation(t *testing.T) {
 	}
 }
 
+func TestServiceBufferedPacketsPreserveContinuousFlow(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		active time.Duration
+		idle   time.Duration
+		reason uint8
+	}{
+		{name: "idle", active: 10 * time.Second, idle: 3 * time.Second, reason: 1},
+		{name: "active", active: 3 * time.Second, idle: 10 * time.Second, reason: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, m, out, clock, key := testService(t)
+			s.config.active = tc.active
+			s.config.idle = tc.idle
+			s.interfaces[7].table = newTable(s.config)
+			m.maxRead = 1
+			m.packets = []Packet{
+				{Key: key, Time: uint64(time.Second), Octets: 100},
+				{Key: key, Time: uint64(2 * time.Second), Octets: 200},
+			}
+			*clock = uint64(5 * time.Second)
+			if err := s.Poll(); err != nil {
+				t.Fatal(err)
+			}
+			if len(allRecords(t, out)) != 0 || !m.Buffered() || len(s.interfaces[7].table.flows) != 1 {
+				t.Fatal("live flow expired before buffered packets were read")
+			}
+			if err := s.Poll(); err != nil {
+				t.Fatal(err)
+			}
+			records := allRecords(t, out)
+			if len(records) != 1 {
+				t.Fatalf("continuous flow produced %d records, want 1", len(records))
+			}
+			if binary.BigEndian.Uint64(records[0][2]) != 2 ||
+				binary.BigEndian.Uint64(records[0][1]) != 300 || records[0][136][0] != tc.reason {
+				t.Fatal("incorrect counters or expiration reason")
+			}
+			if m.Buffered() || len(s.interfaces[7].table.flows) != 0 {
+				t.Fatal("current-clock expiration did not resume after draining")
+			}
+		})
+	}
+}
+
+func TestServiceBufferedPacketsExpireAtPacketTime(t *testing.T) {
+	s, m, out, clock, key := testService(t)
+	m.maxRead = 1
+	m.packets = []Packet{
+		{Key: key, Time: uint64(time.Second), Octets: 100},
+		{Key: key, Time: uint64(4 * time.Second), Octets: 200},
+		{Key: key, Time: uint64(5 * time.Second), Octets: 300},
+	}
+	*clock = uint64(8 * time.Second)
+	for i := 0; i < 2; i++ {
+		if err := s.Poll(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	records := allRecords(t, out)
+	if len(records) != 1 || !m.Buffered() {
+		t.Fatal("packet-time expiration did not run while events remained buffered")
+	}
+	if binary.BigEndian.Uint64(records[0][2]) != 1 || records[0][136][0] != 1 {
+		t.Fatal("incorrect packet-time expiration")
+	}
+	if err := s.Poll(); err != nil {
+		t.Fatal(err)
+	}
+	records = allRecords(t, out)
+	if len(records) != 2 || binary.BigEndian.Uint64(records[1][2]) != 2 ||
+		binary.BigEndian.Uint64(records[1][1]) != 500 || records[1][136][0] != 1 {
+		t.Fatal("buffered flow segment was split or lost")
+	}
+}
+
 func TestDirectionalExpiryAndFlags(t *testing.T) {
 	s, m, out, clock, key := testService(t)
 	key.Protocol = 6

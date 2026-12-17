@@ -3,12 +3,17 @@
 package flow
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -16,6 +21,69 @@ import (
 	"golang.org/x/sys/unix"
 	"veth-manager/internal/firewall"
 )
+
+func TestKernelFirewallSandoStateDirectory(t *testing.T) {
+	path := os.Getenv("SANDO_SANDBOX_CONFIG")
+	if path == "" {
+		t.Skip("run tests/sando_sandbox_test.sh with a compiled flow test binary")
+	}
+	requireKernel(t)
+	c, err := firewall.LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, readOnly := range []string{path, c.ManualRules} {
+		f, err := os.OpenFile(readOnly, os.O_WRONLY, 0)
+		if err == nil {
+			f.Close()
+			t.Fatalf("administrator file is writable: %s", readOnly)
+		}
+		if !errors.Is(err, unix.EROFS) {
+			t.Fatalf("expected read-only filesystem for %s: %v", readOnly, err)
+		}
+	}
+	body := `[{"ignorelist_id":"sandbox","src_ip":"*","dst_ip":"*","dst_port":443,"protocol":17}]`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer server.Close()
+	c.Enabled, c.SandoEndpoint = true, server.URL
+	initial, err := firewall.LoadPolicy(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := configuredFirewallTestMeter(t, initial.Rules, c, 1, 0)
+	s, _, _, _, _ := testService(t)
+	s.options.firewall = initial
+	s.interfaces[7].meter, s.interfaces[7].firewall = m, initial
+	s.dropLog, err = os.Create(filepath.Join(t.TempDir(), "drops.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.dropLog.Close()
+	verdict(t, m, "meter", ipv4Packet(false, 1234), 2)
+	poller := firewall.SandoPoller{Config: c, Client: server.Client()}
+	for _, port := range []uint16{443, 444} {
+		body = fmt.Sprintf(`[{"ignorelist_id":"sandbox","src_ip":"*","dst_ip":"*","dst_port":%d,"protocol":17}]`, port)
+		update, err := poller.Poll(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := s.ReloadFirewall(update.Policy, update.Save); err != nil || n != 1 {
+			t.Fatalf("persist and reload port %d: updated=%d error=%v", port, n, err)
+		}
+		saved, err := firewall.LoadPolicy(c)
+		if err != nil || len(saved.Rules) != 1 || saved.Rules[0].DestinationPort != fmt.Sprint(port) {
+			t.Fatalf("saved policy did not change to port %d: %+v %v", port, saved, err)
+		}
+		packet := ipv4Packet(false, 1234)
+		binary.BigEndian.PutUint16(packet[36:38], port)
+		verdict(t, m, "meter", packet, ^uint32(0))
+		if port == 444 {
+			verdict(t, m, "meter", ipv4Packet(false, 1234), 2)
+		}
+	}
+}
 
 func firewallTestMeter(t *testing.T, rules []firewall.Rule, icmp bool, rate, filter uint32) *kernelMeter {
 	return configuredFirewallTestMeter(t, rules, firewall.Config{Enabled: true, PermitAllICMP: icmp}, rate, filter)

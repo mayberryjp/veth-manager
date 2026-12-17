@@ -17,6 +17,12 @@ import (
 
 const MaxRulesPerVeth = 256
 
+const (
+	DefaultDropHTTPMaxBytes    = 64 << 20
+	DefaultDropHTTPMaxEvents   = 65536
+	DefaultDropHTTPMaxPatterns = 65536
+)
+
 type Config struct {
 	Enabled              bool   `yaml:"enabled"`
 	AuditMode            bool   `yaml:"audit_mode"`
@@ -32,6 +38,9 @@ type Config struct {
 	DropLog              string `yaml:"drop_log"`
 	DropHTTPURL          string `yaml:"drop_http_url"`
 	DropHTTPToken        string `yaml:"drop_http_token"`
+	DropHTTPMaxBytes     int    `yaml:"drop_http_max_bytes"`
+	DropHTTPMaxEvents    int    `yaml:"drop_http_max_events"`
+	DropHTTPMaxPatterns  int    `yaml:"drop_http_max_patterns"`
 }
 
 type Rule struct {
@@ -111,6 +120,10 @@ func validateNodes(n *yaml.Node) error {
 			if key.Value == "drop_http_token" && (value.Kind != yaml.ScalarNode || value.Tag != "!!str") {
 				return fmt.Errorf("drop_http_token must be a string")
 			}
+			if (key.Value == "drop_http_max_bytes" || key.Value == "drop_http_max_events" || key.Value == "drop_http_max_patterns") &&
+				(value.Kind != yaml.ScalarNode || value.Tag != "!!int") {
+				return fmt.Errorf("%s must be an integer", key.Value)
+			}
 			if (key.Value == "enabled" || key.Value == "audit_mode" || key.Value == "permit_all_icmp" || key.Value == "sando_match" || key.Value == "sando_poll" || key.Value == "log") &&
 				(value.Kind != yaml.ScalarNode || value.Tag != "!!bool") {
 				return fmt.Errorf("%s must be a boolean", key.Value)
@@ -131,7 +144,10 @@ func LoadConfig(path string) (Config, error) {
 		return Config{}, err
 	}
 	path = absolute
-	c := Config{PermitAllICMP: true, SandoDirection: "both", EnforcementDirection: "both", SandoAssignment: "endpoint", SandoPollInterval: "60s"}
+	c := Config{
+		PermitAllICMP: true, SandoDirection: "both", EnforcementDirection: "both", SandoAssignment: "endpoint", SandoPollInterval: "60s",
+		DropHTTPMaxBytes: DefaultDropHTTPMaxBytes, DropHTTPMaxEvents: DefaultDropHTTPMaxEvents, DropHTTPMaxPatterns: DefaultDropHTTPMaxPatterns,
+	}
 	if err := readYAML(path, &c); err != nil {
 		return c, err
 	}
@@ -153,6 +169,9 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if c.DropHTTPToken != "" && c.DropHTTPURL == "" {
 		return c, fmt.Errorf("drop_http_token requires drop_http_url")
+	}
+	if c.DropHTTPMaxBytes <= 0 || c.DropHTTPMaxEvents <= 0 || c.DropHTTPMaxPatterns <= 0 {
+		return c, fmt.Errorf("drop_http_max_bytes, drop_http_max_events and drop_http_max_patterns must be positive integers")
 	}
 	if _, err := direction(c.SandoDirection); err != nil {
 		return c, fmt.Errorf("sando_direction: %w", err)
