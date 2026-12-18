@@ -18,6 +18,11 @@ docker_executable: docker
 # ref: main
 # directory: house
 
+# Skip whole Compose projects, including pending retries. Leaves containers and
+# saved state untouched. Names match Compose name, otherwise the filename stem.
+exclude_projects: []
+#  - portainer
+
 # The first check deploys. Later deployments require changed compose_file
 # contents, except retries/repairs of pending deployments. Unrelated commits skip.
 # Relative env_file, build, and config paths use the full repository snapshot.

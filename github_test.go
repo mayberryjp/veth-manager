@@ -529,6 +529,79 @@ func TestGitHubDirectoryRejectsAmbiguousDiscoveryBeforeDeploying(t *testing.T) {
 	}
 }
 
+func TestGitHubDirectoryExcludesResolvedProjectNames(t *testing.T) {
+	d, _, _, _ := githubDirectoryTestDeployer(t)
+	d.settings.ExcludeProjects = []string{"homeassistant"}
+	var output bytes.Buffer
+	d.log = slog.New(slog.NewTextHandler(&output, nil))
+	var applied []string
+	d.apply = func(_ context.Context, project githubProject, _ string) error {
+		applied = append(applied, project.Name)
+		return nil
+	}
+	if err := d.run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(applied, []string{"mqtt"}) {
+		t.Fatalf("excluded project's resolved name was not skipped: %v", applied)
+	}
+	project := githubProject{Name: "homeassistant", Repository: "owner/repo", Ref: "main", ComposeFile: "house/ha.yaml"}
+	if _, err := os.Stat(filepath.Join(d.settings.stateDir, d.identity(project)+".json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("excluded discovered project wrote deployment state")
+	}
+	if !strings.Contains(output.String(), "GitHub Compose project excluded") ||
+		!strings.Contains(output.String(), "homeassistant") {
+		t.Fatal("excluded project was not logged")
+	}
+	d.settings.ExcludeProjects = append(d.settings.ExcludeProjects, "mqtt")
+	applied = nil
+	if err := d.run(context.Background(), false); err != nil || len(applied) != 0 {
+		t.Fatalf("excluding every discovered project should succeed without deployment: applied=%v, err=%v", applied, err)
+	}
+}
+
+func TestGitHubExclusionPreservesPendingRetryUntilRemoved(t *testing.T) {
+	d, _, _ := githubTestDeployer(t)
+	d.apply = func(context.Context, githubProject, string) error {
+		return errors.New("injected partial failure")
+	}
+	if err := d.run(context.Background(), false); err == nil {
+		t.Fatal("expected pending deployment after partial failure")
+	}
+	pendingPath := filepath.Join(d.settings.stateDir, d.identity(d.settings.Projects[0])+".pending")
+	before, err := os.ReadFile(pendingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.settings.ExcludeProjects = []string{"app"}
+	restarted, err := newGitHubDeployer(d.settings, d.endpoint, d.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.apiBase = "http://127.0.0.1:1"
+	restarted.apply = func(context.Context, githubProject, string) error {
+		t.Fatal("excluded explicit project retried deployment")
+		return nil
+	}
+	if err := restarted.run(context.Background(), false); err != nil {
+		t.Fatalf("excluded explicit project should not fetch GitHub or retry: %v", err)
+	}
+	after, err := os.ReadFile(pendingPath)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("exclusion modified pending deployment state")
+	}
+	restarted.settings.ExcludeProjects = nil
+	restarted.apiBase, restarted.client = d.apiBase, d.client
+	calls := 0
+	restarted.apply = func(context.Context, githubProject, string) error { calls++; return nil }
+	if err := restarted.run(context.Background(), false); err != nil || calls != 1 {
+		t.Fatalf("removing exclusion did not resume pending retry: calls=%d, err=%v", calls, err)
+	}
+	if _, err := os.Stat(pendingPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("successful resumed retry did not clear pending state")
+	}
+}
+
 func TestGitHubDirectoryDryRunDiscoversWithoutPersistentWrites(t *testing.T) {
 	d, _, _, _ := githubDirectoryTestDeployer(t)
 	var output bytes.Buffer

@@ -28,6 +28,7 @@ type githubConfig struct {
 	Ref               string          `yaml:"ref"`
 	Directory         string          `yaml:"directory"`
 	Projects          []githubProject `yaml:"projects"`
+	ExcludeProjects   []string        `yaml:"exclude_projects"`
 	interval          time.Duration
 	timeout           time.Duration
 	stateDir          string
@@ -78,6 +79,12 @@ func githubMapping(node *yaml.Node, fields map[string]string) error {
 		}
 		if tag == "!!seq" {
 			for _, project := range value.Content {
+				if key.Value == "exclude_projects" {
+					if project.Kind != yaml.ScalarNode || project.Tag != "!!str" {
+						return fmt.Errorf("GitHub exclude_projects requires literal project name strings")
+					}
+					continue
+				}
 				if err := githubMapping(project, map[string]string{
 					"name": "!!str", "repository": "!!str", "ref": "!!str", "compose_file": "!!str",
 				}); err != nil {
@@ -117,6 +124,7 @@ func loadGitHubConfig(filename string, explicit bool) (githubConfig, error) {
 		"enabled": "!!bool", "api_token": "!!str", "check_interval": "!!str",
 		"deployment_timeout": "!!str", "docker_executable": "!!str", "projects": "!!seq",
 		"repository": "!!str", "ref": "!!str", "directory": "!!str",
+		"exclude_projects": "!!seq",
 	}); err != nil {
 		return c, err
 	}
@@ -158,6 +166,13 @@ func (c *githubConfig) validate() error {
 		if !githubValidRef(c.Ref) {
 			return fmt.Errorf("GitHub directory ref is invalid")
 		}
+	}
+	excluded := make(map[string]bool)
+	for _, name := range c.ExcludeProjects {
+		if !githubProjectName.MatchString(name) || excluded[name] {
+			return fmt.Errorf("GitHub exclude_projects requires unique lowercase Compose project names")
+		}
+		excluded[name] = true
 	}
 	seen := make(map[string]bool)
 	for i := range c.Projects {

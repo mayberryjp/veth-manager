@@ -508,6 +508,8 @@ docker_executable: docker
 repository: mayberryjp/dockercompose
 ref: main
 directory: house
+exclude_projects:
+  - portainer
 ```
 
 This discovers independent Compose projects directly inside the selected host
@@ -560,6 +562,16 @@ commit. `compose_file` is a repository-relative path; nested directories work.
 Each project watches one Compose file. Project names must be unique.
 Explicit entries may be combined with folder discovery, but all project names
 must be unique across both. Do not list the same project twice.
+
+Use `exclude_projects` to leave projects managed elsewhere alone. This matches
+the resolved Compose **project name**, not container names or file paths, and
+applies to both discovered and explicit projects. Excluded projects are logged
+as `GitHub Compose project excluded` and skipped, including pending retries.
+Exclusion does not stop, delete, or roll back containers, or modify saved
+deployment state. Removing an exclusion resumes normal content checks and any
+pending retry. Restart the worker after changing the list. This only controls
+GitHub redeployment; Docker startup ordering and stopped-container recovery
+retain their separate configuration.
 
 Use a fine-grained GitHub API token granting **Contents: read** for only the
 selected repositories. This uses HTTPS API authentication, not SSH keys.

@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -284,6 +285,9 @@ func (d *githubDeployer) run(ctx context.Context, dryRun bool) error {
 		defer cleanup()
 		seen := make(map[string]bool)
 		for _, project := range append(append([]githubProject(nil), projects...), discovered...) {
+			if slices.Contains(d.settings.ExcludeProjects, project.Name) {
+				continue
+			}
 			if seen[project.Name] {
 				return fmt.Errorf("GitHub discovery requires unique project names; duplicate %s", project.Name)
 			}
@@ -295,6 +299,10 @@ func (d *githubDeployer) run(ctx context.Context, dryRun bool) error {
 	for i, project := range append(projects, discovered...) {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if slices.Contains(d.settings.ExcludeProjects, project.Name) {
+			d.log.Info("GitHub Compose project excluded", "project", project.Name)
+			continue
 		}
 		check, cancel := context.WithTimeout(ctx, d.settings.timeout)
 		var err error
