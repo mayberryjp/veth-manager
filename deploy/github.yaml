@@ -5,6 +5,9 @@ enabled: false
 api_token: ""
 check_interval: 5m
 deployment_timeout: 10m
+# Compose readiness wait; whole-second duration. The overall deployment timeout
+# above also covers fetching, validation, pulls, and builds, so allow headroom.
+compose_wait_timeout: 2m
 
 # Requires the official Docker CLI with the Docker Compose plugin.
 docker_executable: docker

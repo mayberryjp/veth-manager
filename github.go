@@ -611,7 +611,8 @@ func (d *githubDeployer) applyCompose(ctx context.Context, project githubProject
 	// dependencies, needed only when GitHub deployment is enabled.
 	for _, action := range [][]string{
 		{"config", "--quiet"},
-		{"up", "--detach", "--force-recreate", "--pull", "always", "--build", "--wait", "--wait-timeout", "120"},
+		{"up", "--detach", "--force-recreate", "--pull", "always", "--build", "--wait", "--wait-timeout",
+			strconv.FormatInt(int64(d.settings.waitTimeout/time.Second), 10)},
 	} {
 		args := append(append([]string(nil), base...), action...)
 		command := exec.CommandContext(ctx, d.settings.DockerExecutable, args...)

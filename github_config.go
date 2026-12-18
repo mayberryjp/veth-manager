@@ -19,19 +19,21 @@ const defaultGitHubConfig = "/etc/veth-manager/github.yaml"
 const defaultGitHubStateDir = "/var/lib/veth-manager/github"
 
 type githubConfig struct {
-	Enabled           bool            `yaml:"enabled"`
-	APIToken          string          `yaml:"api_token"`
-	CheckInterval     string          `yaml:"check_interval"`
-	DeploymentTimeout string          `yaml:"deployment_timeout"`
-	DockerExecutable  string          `yaml:"docker_executable"`
-	Repository        string          `yaml:"repository"`
-	Ref               string          `yaml:"ref"`
-	Directory         string          `yaml:"directory"`
-	Projects          []githubProject `yaml:"projects"`
-	ExcludeProjects   []string        `yaml:"exclude_projects"`
-	interval          time.Duration
-	timeout           time.Duration
-	stateDir          string
+	Enabled            bool            `yaml:"enabled"`
+	APIToken           string          `yaml:"api_token"`
+	CheckInterval      string          `yaml:"check_interval"`
+	DeploymentTimeout  string          `yaml:"deployment_timeout"`
+	ComposeWaitTimeout string          `yaml:"compose_wait_timeout"`
+	DockerExecutable   string          `yaml:"docker_executable"`
+	Repository         string          `yaml:"repository"`
+	Ref                string          `yaml:"ref"`
+	Directory          string          `yaml:"directory"`
+	Projects           []githubProject `yaml:"projects"`
+	ExcludeProjects    []string        `yaml:"exclude_projects"`
+	interval           time.Duration
+	timeout            time.Duration
+	waitTimeout        time.Duration
+	stateDir           string
 }
 
 type githubProject struct {
@@ -97,8 +99,8 @@ func githubMapping(node *yaml.Node, fields map[string]string) error {
 }
 
 func loadGitHubConfig(filename string, explicit bool) (githubConfig, error) {
-	c := githubConfig{CheckInterval: "5m", DeploymentTimeout: "10m", DockerExecutable: "docker",
-		interval: 5 * time.Minute, timeout: 10 * time.Minute, stateDir: defaultGitHubStateDir}
+	c := githubConfig{CheckInterval: "5m", DeploymentTimeout: "10m", ComposeWaitTimeout: "2m", DockerExecutable: "docker",
+		interval: 5 * time.Minute, timeout: 10 * time.Minute, waitTimeout: 2 * time.Minute, stateDir: defaultGitHubStateDir}
 	f, err := os.Open(filename)
 	if errors.Is(err, os.ErrNotExist) && !explicit {
 		return c, nil
@@ -124,7 +126,8 @@ func loadGitHubConfig(filename string, explicit bool) (githubConfig, error) {
 		"enabled": "!!bool", "api_token": "!!str", "check_interval": "!!str",
 		"deployment_timeout": "!!str", "docker_executable": "!!str", "projects": "!!seq",
 		"repository": "!!str", "ref": "!!str", "directory": "!!str",
-		"exclude_projects": "!!seq",
+		"exclude_projects":     "!!seq",
+		"compose_wait_timeout": "!!str",
 	}); err != nil {
 		return c, err
 	}
@@ -146,6 +149,10 @@ func (c *githubConfig) validate() error {
 	c.timeout, err = time.ParseDuration(c.DeploymentTimeout)
 	if err != nil || c.timeout <= 0 {
 		return fmt.Errorf("GitHub deployment_timeout must be a positive duration")
+	}
+	c.waitTimeout, err = time.ParseDuration(c.ComposeWaitTimeout)
+	if err != nil || c.waitTimeout < time.Second || c.waitTimeout%time.Second != 0 {
+		return fmt.Errorf("GitHub compose_wait_timeout must be a duration of at least 1s in whole seconds")
 	}
 	if strings.TrimSpace(c.DockerExecutable) == "" || strings.ContainsRune(c.DockerExecutable, '\x00') {
 		return fmt.Errorf("GitHub docker_executable must not be empty")

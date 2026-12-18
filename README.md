@@ -504,6 +504,7 @@ enabled: true
 api_token: "YOUR_GITHUB_API_TOKEN"
 check_interval: 5m
 deployment_timeout: 10m
+compose_wait_timeout: 2m
 docker_executable: docker
 repository: mayberryjp/dockercompose
 ref: main
@@ -548,6 +549,7 @@ enabled: true
 api_token: "YOUR_GITHUB_API_TOKEN"
 check_interval: 5m
 deployment_timeout: 10m
+compose_wait_timeout: 2m
 docker_executable: docker
 projects:
   - name: my-app
@@ -586,6 +588,15 @@ Compose without a shell; it never runs `git` or `systemctl`. The deployment
 uses the same Docker `endpoint` as the other controllers. Configure registry
 access separately when using private images; the GitHub token is not a
 container-registry credential.
+
+`compose_wait_timeout` controls Compose's readiness wait (`--wait-timeout`).
+It defaults to `2m` and accepts durations of at least `1s` in whole seconds,
+such as `5m` or `1m30s`. Increase it for long health-check intervals or slow
+startup. The separate `deployment_timeout` (default `10m`) caps the whole
+project check, including downloads, validation, image pulls/builds, and readiness
+waiting; allow enough headroom or that overall limit will end the operation
+first. Changing either timeout does not itself trigger a deployment, but takes
+effect for future deployments and pending retries after restarting the worker.
 
 On the first enabled check, the project is deployed. On later checks:
 

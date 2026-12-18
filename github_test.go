@@ -39,7 +39,7 @@ func githubTestDeployer(t *testing.T) (*githubDeployer, *string, *string) {
 	}))
 	t.Cleanup(server.Close)
 	settings := githubConfig{Enabled: true, APIToken: "fake-test-token",
-		CheckInterval: "5m", DeploymentTimeout: "10m", DockerExecutable: "docker",
+		CheckInterval: "5m", DeploymentTimeout: "10m", ComposeWaitTimeout: "2m", DockerExecutable: "docker",
 		Projects: []githubProject{{Name: "app", Repository: "owner/repo", Ref: "main", ComposeFile: "deploy/compose.yaml"}},
 		stateDir: filepath.Join(t.TempDir(), "state")}
 	d, err := newGitHubDeployer(settings, "unix:///var/run/docker.sock", slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -393,7 +393,7 @@ func githubDirectoryTestDeployer(t *testing.T) (*githubDeployer, *string, *map[s
 	}))
 	t.Cleanup(server.Close)
 	settings := githubConfig{Enabled: true, APIToken: "fake-test-token",
-		CheckInterval: "5m", DeploymentTimeout: "10m", DockerExecutable: "docker",
+		CheckInterval: "5m", DeploymentTimeout: "10m", ComposeWaitTimeout: "2m", DockerExecutable: "docker",
 		Repository: "owner/repo", Directory: "house", stateDir: filepath.Join(t.TempDir(), "state")}
 	d, err := newGitHubDeployer(settings, "unix:///var/run/docker.sock",
 		slog.New(slog.NewTextHandler(io.Discard, nil)))

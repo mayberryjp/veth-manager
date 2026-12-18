@@ -43,6 +43,23 @@ func init() {
 }
 
 func TestGitHubComposeInvocationIsPinnedAndDirect(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		config  string
+		seconds string
+	}{
+		{name: "default", seconds: "120"},
+		{name: "five minutes", config: "compose_wait_timeout: 5m\n", seconds: "300"},
+		{name: "minutes and seconds", config: "compose_wait_timeout: 1m31s\n", seconds: "91"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testGitHubComposeInvocation(t, test.config, test.seconds)
+		})
+	}
+}
+
+func testGitHubComposeInvocation(t *testing.T, config, seconds string) {
+	t.Helper()
 	dir := t.TempDir()
 	snapshot := filepath.Join(dir, "snapshot")
 	composeDir := filepath.Join(snapshot, "deploy")
@@ -59,8 +76,17 @@ func TestGitHubComposeInvocationIsPinnedAndDirect(t *testing.T) {
 	t.Setenv("DOCKER_HOST", "tcp://wrong:1")
 	t.Setenv("DOCKER_CONFIG", snapshot)
 	t.Setenv("COMPOSE_FILE", "wrong.yaml")
-	d := &githubDeployer{settings: githubConfig{DockerExecutable: executable,
-		stateDir: filepath.Join(dir, "state")}, endpoint: "unix:///var/run/docker.sock",
+	configPath := filepath.Join(dir, "github.yaml")
+	if err := os.WriteFile(configPath, []byte("enabled: false\n"+config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := loadGitHubConfig(configPath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.DockerExecutable = executable
+	settings.stateDir = filepath.Join(dir, "state")
+	d := &githubDeployer{settings: settings, endpoint: "unix:///var/run/docker.sock",
 		log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	project := githubProject{Name: "app", ComposeFile: "deploy/compose.yaml"}
 	if err := d.applyCompose(context.Background(), project, snapshot); err != nil {
@@ -77,7 +103,7 @@ func TestGitHubComposeInvocationIsPinnedAndDirect(t *testing.T) {
 		"--file", filepath.Join(snapshot, "deploy", "compose.yaml")}
 	for _, action := range [][]string{
 		{"config", "--quiet"},
-		{"up", "--detach", "--force-recreate", "--pull", "always", "--build", "--wait", "--wait-timeout", "120"},
+		{"up", "--detach", "--force-recreate", "--pull", "always", "--build", "--wait", "--wait-timeout", seconds},
 	} {
 		var record githubCommandRecord
 		if err := decoder.Decode(&record); err != nil {
