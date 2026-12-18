@@ -93,6 +93,11 @@ func (r *containerRecovery) run(ctx context.Context, docker dockerStartupAPI, se
 			delete(r.stopped, target.ID)
 			continue
 		}
+		if err := checkComposeContainerStart(ctx, docker, current); err != nil {
+			delete(r.stopped, target.ID)
+			problems = append(problems, fmt.Errorf("recover container %s: %w", target.Name, err))
+			continue
+		}
 		if err := checkDockerMaintenance(r.maintenancePath); err != nil {
 			r.stopped = nil
 			return errors.Join(append(problems, err)...)

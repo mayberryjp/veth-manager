@@ -23,6 +23,55 @@ type dockerStartupAPI interface {
 
 const defaultDockerStartupState = "/var/lib/veth-manager/docker-startup.json"
 
+const (
+	composeProjectLabel = "com.docker.compose.project"
+	composeServiceLabel = "com.docker.compose.service"
+	composeReplicaLabel = "com.docker.compose.container-number"
+	composeReplaceLabel = "com.docker.compose.replace"
+	composeOneoffLabel  = "com.docker.compose.oneoff"
+)
+
+func checkComposeContainerStart(ctx context.Context, docker dockerStartupAPI, current container) error {
+	labels := current.Config.Labels
+	if labels[composeProjectLabel] == "" || labels[composeServiceLabel] == "" ||
+		strings.EqualFold(labels[composeOneoffLabel], "true") {
+		return nil
+	}
+	name := strings.TrimPrefix(current.Name, "/")
+	// Compose creates replacements as <old-ID[:12]>_<final-name> and only
+	// renames them after removing the old container. The label alone persists.
+	if labels[composeReplaceLabel] != "" && len(name) > 13 && name[12] == '_' {
+		if _, err := hex.DecodeString(name[:12]); err == nil {
+			return fmt.Errorf("container %q is an unfinished Compose replacement; automatic start deferred until Compose reconciles it", name)
+		}
+	}
+	ids, err := docker.allContainers(ctx)
+	if err != nil {
+		return fmt.Errorf("Compose replacement inventory: %w", err)
+	}
+	for _, id := range ids {
+		if id == current.ID {
+			continue
+		}
+		other, err := docker.inspect(ctx, id)
+		if err != nil {
+			return fmt.Errorf("Compose replacement inspect %s: %w", id, err)
+		}
+		if other.ID != id {
+			return fmt.Errorf("invalid Compose replacement inventory for container %s", id)
+		}
+		otherLabels := other.Config.Labels
+		if labels[composeProjectLabel] == otherLabels[composeProjectLabel] &&
+			labels[composeServiceLabel] == otherLabels[composeServiceLabel] &&
+			labels[composeReplicaLabel] == otherLabels[composeReplicaLabel] &&
+			!strings.EqualFold(otherLabels[composeOneoffLabel], "true") {
+			return fmt.Errorf("container %q overlaps Compose project %q service %q replica %q with container %q; automatic start deferred until Compose reconciles them",
+				name, labels[composeProjectLabel], labels[composeServiceLabel], labels[composeReplicaLabel], strings.TrimPrefix(other.Name, "/"))
+		}
+	}
+	return nil
+}
+
 type startupTarget struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
@@ -164,6 +213,9 @@ func (s *containerStarter) run(ctx context.Context, docker dockerStartupAPI, set
 			if strings.TrimPrefix(current.Name, "/") != target.Name {
 				log.Info("startup target renamed; skipping retired container", "container", target.Name, "container_id", target.ID)
 			} else if !current.State.Running {
+				if err := checkComposeContainerStart(ctx, docker, current); err != nil {
+					return err
+				}
 				if current.State.Restarting || current.State.Dead || current.State.Status == "removing" {
 					return fmt.Errorf("startup container %q is not startable yet (state %q)", target.Name, current.State.Status)
 				}

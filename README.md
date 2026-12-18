@@ -366,6 +366,19 @@ but successfully processed containers are not started again during those retries
 A captured container that is removed or renamed is logged and skipped rather
 than replaced by a newly created container with the same name.
 
+Before automatically starting a Compose container, startup ordering and
+stopped-container recovery check for an unfinished replacement. Temporary
+replacement names (`<12-hex-ID>_<final-name>` with Compose's replacement label),
+and overlapping containers with the same Compose project, service, and replica
+number, defer automatic starts until Compose reconciles them. This is checked
+again before starting containers from a saved plan. A startup conflict preserves
+the pending target and delays later starts; recovery logs the conflict and
+resets that target's recovery grace period. Already-running containers are not
+stopped. Distinct scaled replicas and finalized replacements remain eligible.
+The replacement label alone does not exclude a container, because Compose
+retains it after successful recreation. Compose one-off jobs are not treated as
+replica overlaps.
+
 Progress and the completed connection-session ID are atomically saved in
 `/var/lib/veth-manager/docker-startup.json`. Once complete, there are **no further
 starts from the startup sequencer for that connection session**, even if a container crashes,

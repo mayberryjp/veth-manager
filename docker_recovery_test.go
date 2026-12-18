@@ -24,6 +24,75 @@ func recoveryFixture(t *testing.T) (*containerRecovery, *startupDocker, dockerCo
 		d, dockerConfig{RestartStoppedContainers: true, RestartGracePeriod: "60m", restartGrace: time.Hour, order: []string{"alpha"}}
 }
 
+func TestRecoveryDefersComposeOverlapAndResetsGrace(t *testing.T) {
+	r, d, settings := recoveryFixture(t)
+	d.containersByID["a"] = composeLifecycleContainer("a", "alpha", "1")
+	now := time.Now()
+	ctx := context.Background()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if err := r.run(ctx, d, settings, now, false, log); err != nil {
+		t.Fatal(err)
+	}
+	d.containersByID["replacement"] = composeLifecycleContainer("replacement", "temporary-alpha", "1")
+	d.ids = append(d.ids, "replacement")
+	if err := r.run(ctx, d, settings, now.Add(time.Hour), false, log); err == nil ||
+		!strings.Contains(err.Error(), "overlaps Compose") || len(d.started) != 0 {
+		t.Fatalf("recovery started overlapping Compose replica: starts=%v err=%v", d.started, err)
+	}
+	if _, exists := r.stopped["a"]; exists {
+		t.Fatal("recovery kept an elapsed grace period through an overlap")
+	}
+	delete(d.containersByID, "replacement")
+	d.ids = []string{"a", "b"}
+	if err := r.run(ctx, d, settings, now.Add(2*time.Hour), false, log); err != nil || len(d.started) != 0 {
+		t.Fatalf("resolved overlap did not restart recovery grace: %v", err)
+	}
+	if err := r.run(ctx, d, settings, now.Add(3*time.Hour), false, log); err != nil ||
+		len(d.started) != 1 || d.started[0] != "a" {
+		t.Fatalf("recovery did not resume after resolved overlap and grace: starts=%v err=%v", d.started, err)
+	}
+}
+
+func TestRecoveryRechecksComposeReplacementImmediatelyBeforeStart(t *testing.T) {
+	r, base, settings := recoveryFixture(t)
+	base.containersByID["a"] = composeLifecycleContainer("a", "alpha", "1")
+	d := &recoveryRecheckDocker{startupDocker: base}
+	d.change = func() {
+		base.containersByID["replacement"] = composeLifecycleContainer("replacement", "temporary-alpha", "1")
+		base.ids = append(base.ids, "replacement")
+	}
+	now := time.Now()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if err := r.run(context.Background(), d, settings, now, false, log); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.run(context.Background(), d, settings, now.Add(time.Hour), false, log); err == nil ||
+		!strings.Contains(err.Error(), "overlaps Compose") || len(base.started) != 0 {
+		t.Fatalf("recovery missed replacement created during recheck: starts=%v err=%v", base.started, err)
+	}
+}
+
+func TestRecoveryDefersLoneTemporaryComposeReplacement(t *testing.T) {
+	r, d, settings := recoveryFixture(t)
+	temporary := composeLifecycleContainer("a", "aaaaaaaaaaaa_alpha", "1")
+	temporary.Config.Labels[composeReplaceLabel] = "alpha"
+	d.containersByID["a"] = temporary
+	settings.order = []string{"*"}
+	now := time.Now()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for _, elapsed := range []time.Duration{0, time.Hour} {
+		err := r.run(context.Background(), d, settings, now.Add(elapsed), false, log)
+		if elapsed == time.Hour && (err == nil || !strings.Contains(err.Error(), "unfinished Compose replacement")) {
+			t.Fatalf("lone temporary replacement was not deferred: %v", err)
+		}
+	}
+	for _, id := range d.started {
+		if id == "a" {
+			t.Fatal("recovery started a temporary Compose replacement")
+		}
+	}
+}
+
 func TestRecoveryGraceAndLogging(t *testing.T) {
 	r, d, settings := recoveryFixture(t)
 	now := time.Now()

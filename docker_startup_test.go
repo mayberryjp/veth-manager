@@ -64,6 +64,112 @@ func (d *startupDocker) start(_ context.Context, id string) error {
 	return nil
 }
 
+func composeLifecycleContainer(id, name, replica string) container {
+	c := container{ID: id, Name: "/" + name}
+	c.Config.Labels = map[string]string{
+		composeProjectLabel: "openclaw",
+		composeServiceLabel: "gateway",
+		composeReplicaLabel: replica,
+	}
+	c.State.Status = "exited"
+	c.State.FinishedAt = "2026-12-01T00:00:00Z"
+	return c
+}
+
+func TestStartupDefersPartialComposeReplacement(t *testing.T) {
+	for _, mode := range []string{"original first", "temporary first", "temporary alone", "running replacement"} {
+		t.Run(mode, func(t *testing.T) {
+			oldID, newID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+			old := composeLifecycleContainer(oldID, "openclaw-gateway", "1")
+			replacement := composeLifecycleContainer(newID, oldID[:12]+"_openclaw-gateway", "1")
+			replacement.Config.Labels[composeReplaceLabel] = "openclaw-gateway"
+			d := &startupDocker{ids: []string{oldID, newID},
+				containersByID: map[string]container{oldID: old, newID: replacement}}
+			order := []string{"openclaw-gateway", "*"}
+			switch mode {
+			case "temporary first":
+				order = []string{"*"}
+			case "temporary alone":
+				delete(d.containersByID, oldID)
+				d.ids, order = []string{newID}, []string{"*"}
+			case "running replacement":
+				replacement.State.Running = true
+				d.containersByID[newID] = replacement
+			}
+			session := strings.Repeat("c", 32)
+			starter := testContainerStarter(t, &session)
+			settings := dockerConfig{ControlContainerStartOrder: true, order: order}
+			err := starter.run(context.Background(), d, settings, false, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			if err == nil || !strings.Contains(err.Error(), "Compose") || len(d.started) != 0 {
+				t.Fatalf("partial replacement started: starts=%v err=%v", d.started, err)
+			}
+			if starter.state.Completed || len(starter.state.Pending) == 0 {
+				t.Fatal("blocked startup target was discarded instead of deferred")
+			}
+		})
+	}
+}
+
+func TestStartupRechecksComposeOverlapInSavedPlan(t *testing.T) {
+	d := startupFixture()
+	d.containersByID["b"] = composeLifecycleContainer("b", "beta", "1")
+	d.failID = "b"
+	session := strings.Repeat("c", 32)
+	starter := testContainerStarter(t, &session)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx := context.Background()
+	if err := starter.run(ctx, d, startupSettings(), false, log); err == nil {
+		t.Fatal("expected initial start failure")
+	}
+	d.failID = ""
+	d.containersByID["replacement"] = composeLifecycleContainer("replacement", "temporary-beta", "1")
+	d.ids = append(d.ids, "replacement")
+	restarted := containerStarter{statePath: starter.statePath, invocation: starter.invocation}
+	if err := restarted.run(ctx, d, startupSettings(), false, log); err == nil || !strings.Contains(err.Error(), "overlaps Compose") {
+		t.Fatalf("saved startup plan ignored a new replacement: %v", err)
+	}
+	if !reflect.DeepEqual(d.started, []string{"a"}) {
+		t.Fatalf("saved startup plan started an overlapping replica: %v", d.started)
+	}
+	delete(d.containersByID, "replacement")
+	d.ids = []string{"a", "b"}
+	if err := restarted.run(ctx, d, startupSettings(), false, log); err != nil ||
+		!reflect.DeepEqual(d.started, []string{"a", "b"}) {
+		t.Fatalf("startup did not resume after Compose resolved overlap: starts=%v err=%v", d.started, err)
+	}
+}
+
+func TestComposeFinalizedReplacementsAndScaledReplicasRemainStartable(t *testing.T) {
+	for _, mode := range []string{"finalized replacement", "scaled replica", "oneoff job", "non-Compose name"} {
+		t.Run(mode, func(t *testing.T) {
+			d := startupFixture()
+			current := composeLifecycleContainer("a", "alpha", "1")
+			switch mode {
+			case "finalized replacement":
+				current.Config.Labels[composeReplaceLabel] = "alpha"
+			case "scaled replica":
+				d.containersByID["b"] = composeLifecycleContainer("b", "beta", "2")
+			case "oneoff job":
+				oneoff := composeLifecycleContainer("b", "beta", "1")
+				oneoff.Config.Labels[composeOneoffLabel] = "True"
+				oneoff.State.Running = true
+				d.containersByID["b"] = oneoff
+			case "non-Compose name":
+				current.Name = "/aaaaaaaaaaaa_alpha"
+				current.Config.Labels = nil
+			}
+			d.containersByID["a"] = current
+			session := strings.Repeat("c", 32)
+			starter := testContainerStarter(t, &session)
+			settings := dockerConfig{ControlContainerStartOrder: true, order: []string{strings.TrimPrefix(current.Name, "/")}}
+			if err := starter.run(context.Background(), d, settings, false, slog.New(slog.NewTextHandler(io.Discard, nil))); err != nil ||
+				!reflect.DeepEqual(d.started, []string{"a"}) {
+				t.Fatalf("valid startup was blocked: starts=%v err=%v", d.started, err)
+			}
+		})
+	}
+}
+
 func startupFixture() *startupDocker {
 	return &startupDocker{ids: []string{"a", "b"}, containersByID: map[string]container{
 		"a": {ID: "a", Name: "/alpha"},
