@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -61,7 +62,27 @@ func init() {
 		_, _ = os.Stderr.WriteString("fake-sensitive-compose-output")
 		os.Exit(7)
 	}
+	if slices.Contains(os.Args[1:], "config") {
+		model := os.Getenv("VETH_GITHUB_TEST_MODEL")
+		if model == "" {
+			model = `{"services":{"app":{"image":"example:cached","environment":{"PASSWORD":"fake-sensitive-compose-value"}}}}`
+		}
+		_, _ = os.Stdout.WriteString(model)
+	}
 	os.Exit(0)
+}
+
+func githubExecTestDocker(t *testing.T) *dockerClient {
+	t.Helper()
+	return testDockerServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/images/example:cached/json":
+			_, _ = io.WriteString(w, `{"Id":"cached"}`)
+		default:
+			t.Errorf("unexpected Docker preflight request: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	})
 }
 
 func TestGitHubComposeInvocationIsPinnedAndDirect(t *testing.T) {
@@ -109,7 +130,8 @@ func testGitHubComposeInvocation(t *testing.T, config, seconds string) {
 	settings.DockerExecutable = executable
 	settings.stateDir = filepath.Join(dir, "state")
 	d := &githubDeployer{settings: settings, endpoint: "unix:///var/run/docker.sock",
-		log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+		docker: githubExecTestDocker(t),
+		log:    slog.New(slog.NewTextHandler(io.Discard, nil))}
 	project := githubProject{Name: "app", ComposeFile: "deploy/compose.yaml"}
 	if err := d.applyCompose(context.Background(), project, snapshot); err != nil {
 		t.Fatal(err)
@@ -124,7 +146,7 @@ func testGitHubComposeInvocation(t *testing.T, config, seconds string) {
 		"--host", d.endpoint, "compose", "--project-name", "app", "--project-directory", composeDir,
 		"--file", filepath.Join(snapshot, "deploy", "compose.yaml")}
 	for _, action := range [][]string{
-		{"config", "--quiet"},
+		{"config", "--format", "json"},
 		{"up", "--detach", "--force-recreate", "--pull", "never", "--no-build", "--wait", "--wait-timeout", seconds},
 	} {
 		var record githubCommandRecord

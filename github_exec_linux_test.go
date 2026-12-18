@@ -39,6 +39,7 @@ func TestGitHubComposeCancellationStopsPlugin(t *testing.T) {
 				d := &githubDeployer{
 					settings: githubConfig{DockerExecutable: executable, stateDir: dir, waitTimeout: time.Second},
 					endpoint: "unix:///var/run/docker.sock",
+					docker:   githubExecTestDocker(t),
 					log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 				}
 				ctx, cancel := context.WithCancel(context.Background())

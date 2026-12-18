@@ -268,6 +268,10 @@ keep their observation history, while changed or newly owned pairs lose it.
 Unrelated container events do not restart every pair's grace period.
 Discovery/deletion failures and daemon restarts reset all observations.
 No age state is persisted across restarts.
+If a container listed by Docker disappears before inspection (HTTP 404), cleanup
+logs an informational deferred scan and resets observations without deleting
+anything based on that incomplete inventory. Other discovery failures remain
+errors; network 404s are not classified as container-replacement races.
 
 Cleanup is deliberately restricted to the existing
 `ghcr.io/claymore666/docker-net-dhcp:*` driver's bridge-mode networks, including
@@ -612,8 +616,10 @@ first. Changing either timeout does not itself trigger a deployment, but takes
 effect for future deployments and pending retries after restarting the worker.
 On Linux, timeout or worker cancellation kills the Docker CLI and its Compose
 plugin process group. Output goes directly to the null device so inherited
-output streams cannot hold up cancellation. This does not roll back container
-changes or Docker daemon work already accepted.
+output streams cannot hold up cancellation. Compose's resolved service metadata
+is the exception: validation reads up to 4 MiB of JSON in memory, never logs or
+persists the raw JSON, and bounds output draining if a child retains a pipe. This does not roll back
+container changes or Docker daemon work already accepted.
 
 On the first enabled check, the project is deployed. On later checks:
 
@@ -636,6 +642,30 @@ GitHub polling and repository snapshot downloads still require network access.
 Each project failure is logged immediately with its project name, before the
 next project is checked. The end-of-pass error summary is also retained.
 Compose output remains suppressed because it can contain interpolated secrets.
+
+Every enabled check logs its start and completion, including unchanged checks.
+The completion summary reports status, elapsed milliseconds, deployed, unchanged,
+excluded, failed, dry-run planned, and unchecked project counts. A discovery
+failure is a failed check even when no individual project was reached.
+Real deployments log their revision, Compose file, configured timeout, and reason
+(`first_deployment`, `compose_changed`, or `pending_retry`). Validation, preflight,
+and Compose `up` phases log start/completion; an active phase reports progress
+every 30 seconds with its phase, elapsed time, and remaining deadline.
+
+Before `up`, read-only Docker checks reject custom container names owned by
+another project or service, unmanaged name conflicts, and missing cached service
+images. These checks do not pull, build, adopt, remove, or relabel anything.
+Disabled-profile and zero-replica services are excluded from these preflight
+checks. Docker or validation failures stop deployment rather than bypassing
+preflight. Concurrent external Docker changes can still cause Compose to fail.
+
+After an attempted deployment fails, the worker queries that project's containers
+and logs only their identity, state, and health status, not environment values,
+health-check output, or daemon response bodies. This diagnostic query has its own
+five-second budget, even if the deployment deadline expired; it can add up to five
+seconds before proceeding to the next project. An unavailable diagnostic query
+is a warning and never replaces the original failure or marks deployment applied.
+Running containers after failure do not imply a successful deployment.
 
 A pending deployment is recorded before Compose can mutate Docker. If a
 deployment fails partially and GitHub reverts to the previously successful

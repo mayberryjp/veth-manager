@@ -5,12 +5,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -72,6 +74,59 @@ func cleanupFixture() (*fakeCleanupDocker, *fakeCleanupLinks, *orphanCleaner) {
 	docker := &fakeCleanupDocker{fakeDocker: d}
 	links := &fakeCleanupLinks{fakeLinks: &fakeLinks{hs: []link{stale, peer}}, addresses: map[int]bool{50: false, 51: false}}
 	return docker, links, &orphanCleaner{docker: docker, links: links, minAge: time.Minute}
+}
+
+func TestOrphanCleanupDefersOnlyContainerDiscovery404(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		status   int
+		network  bool
+		deferred bool
+	}{
+		{"container disappeared", http.StatusNotFound, false, true},
+		{"Docker failure", http.StatusInternalServerError, false, false},
+		{"network missing", http.StatusNotFound, true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, links, cleaner := cleanupFixture()
+			now := time.Now()
+			if _, err := cleaner.run(context.Background(), now, nil); err != nil {
+				t.Fatal(err)
+			}
+			if len(cleaner.seen) == 0 {
+				t.Fatal("test did not seed orphan observations")
+			}
+			cleaner.docker = testDockerServer(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/networks":
+					if test.network {
+						_, _ = io.WriteString(w, `[{"Id":"gone"}]`)
+					} else {
+						_, _ = io.WriteString(w, `[]`)
+					}
+				case "/containers/json":
+					_, _ = io.WriteString(w, `[{"Id":"gone"}]`)
+				default:
+					w.WriteHeader(test.status)
+					_, _ = io.WriteString(w, `{"message":"inventory unavailable"}`)
+				}
+			})
+			_, err := cleaner.run(context.Background(), now.Add(time.Minute), nil)
+			if err == nil || errors.Is(err, errCleanupDiscoveryChanged) != test.deferred ||
+				len(cleaner.seen) != 0 || len(links.deleted) != 0 {
+				t.Fatalf("discovery error did not fail closed: err=%v seen=%v deleted=%v", err, cleaner.seen, links.deleted)
+			}
+			var output bytes.Buffer
+			logCleanupError(slog.New(slog.NewJSONHandler(&output, nil)), err, nil)
+			level := `"level":"ERROR"`
+			if test.deferred {
+				level = `"level":"INFO"`
+			}
+			if !strings.Contains(output.String(), level) {
+				t.Fatalf("discovery failure logged at incorrect severity: %s", output.String())
+			}
+		})
+	}
 }
 
 func TestOrphanCleanupRequiresRepeatedObservation(t *testing.T) {

@@ -2,12 +2,16 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"reflect"
 	"sort"
 	"strings"
 	"time"
 )
+
+var errCleanupDiscoveryChanged = errors.New("Docker inventory changed during cleanup discovery")
 
 type cleanupDockerAPI interface {
 	allContainers(context.Context) ([]string, error)
@@ -101,6 +105,9 @@ func (c *orphanCleaner) ownership(ctx context.Context) (map[string]string, map[s
 	for _, id := range ids {
 		container, err := c.docker.inspect(ctx, id)
 		if err != nil {
+			if dockerStatus(err, http.StatusNotFound) {
+				return nil, nil, fmt.Errorf("%w: container disappeared", errCleanupDiscoveryChanged)
+			}
 			return nil, nil, err
 		}
 		if container.ID != id {

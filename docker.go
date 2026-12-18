@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -35,6 +36,9 @@ type container struct {
 		Status     string
 		Pid        int
 		FinishedAt string
+		Health     *struct {
+			Status string
+		}
 	}
 	HostConfig struct {
 		NetworkMode string
@@ -62,6 +66,19 @@ type dockerClient struct {
 	client  *http.Client
 	stream  *http.Client
 	session *dockerSession
+}
+
+type dockerHTTPError struct {
+	status int
+	err    error
+}
+
+func (e *dockerHTTPError) Error() string { return e.err.Error() }
+func (e *dockerHTTPError) Unwrap() error { return e.err }
+
+func dockerStatus(err error, status int) bool {
+	var response *dockerHTTPError
+	return errors.As(err, &response) && response.status == status
 }
 
 func newDocker(socket string) *dockerClient {
@@ -147,9 +164,11 @@ func dockerRequest(ctx context.Context, client *http.Client, path string) (*http
 		defer resp.Body.Close()
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		if readErr != nil {
-			return nil, fmt.Errorf("Docker %s: HTTP %d (reading error: %w)", path, resp.StatusCode, readErr)
+			return nil, &dockerHTTPError{status: resp.StatusCode,
+				err: fmt.Errorf("Docker %s: HTTP %d (reading error: %w)", path, resp.StatusCode, readErr)}
 		}
-		return nil, fmt.Errorf("Docker %s: HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, &dockerHTTPError{status: resp.StatusCode,
+			err: fmt.Errorf("Docker %s: HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))}
 	}
 	return resp, nil
 }

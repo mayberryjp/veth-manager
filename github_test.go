@@ -172,8 +172,14 @@ func TestGitHubLogsProjectFailureBeforeNextProject(t *testing.T) {
 					Project string `json:"project"`
 					Error   string `json:"error"`
 				}
-				if err := json.NewDecoder(&output).Decode(&entry); err != nil {
-					t.Fatalf("project failure not logged before next deployment: %v", err)
+				decoder := json.NewDecoder(bytes.NewReader(output.Bytes()))
+				for {
+					if err := decoder.Decode(&entry); err != nil {
+						t.Fatalf("project failure not logged before next deployment: %v", err)
+					}
+					if entry.Message == "GitHub Compose project failed; deployment remains pending for retry" {
+						break
+					}
 				}
 				if entry.Level != "ERROR" || entry.Project != first || entry.Error != failure.Error() ||
 					entry.Message != "GitHub Compose project failed; deployment remains pending for retry" {

@@ -92,6 +92,17 @@ func logCleanupScan(log *slog.Logger, result cleanupResult, dryRun bool) {
 		"eligible", result.Eligible, "deleted", len(result.Deleted), "dry_run", dryRun)
 }
 
+func logCleanupError(log *slog.Logger, err, previous error) error {
+	if err != nil && (previous == nil || err.Error() != previous.Error()) {
+		if errors.Is(err, errCleanupDiscoveryChanged) {
+			log.Info("orphan DHCP cleanup deferred; Docker inventory changed and observations reset")
+		} else {
+			log.Error("orphan DHCP cleanup failed; observations reset and daemon will retry", "error", err)
+		}
+	}
+	return err
+}
+
 func monitoredInterfaces(mappings []mapping) []flow.Interface {
 	var interfaces []flow.Interface
 	for _, m := range mappings {
@@ -306,12 +317,7 @@ func run(log *slog.Logger) (runErr error) {
 	var cleanupTicks <-chan time.Time
 	var previousCleanupError error
 	revalidateCleanup := func() {
-		if err := cleaner.revalidate(ctx); err != nil {
-			if previousCleanupError == nil || err.Error() != previousCleanupError.Error() {
-				log.Error("orphan DHCP cleanup failed; observations reset and daemon will retry", "error", err)
-			}
-			previousCleanupError = err
-		}
+		previousCleanupError = logCleanupError(log, cleaner.revalidate(ctx), previousCleanupError)
 	}
 	cleanup := func() {
 		result, err := cleaner.run(ctx, time.Now(), func(pair dhcpPair) {
@@ -319,18 +325,14 @@ func run(log *slog.Logger) (runErr error) {
 				"peer", pair.Peer.Name, "bridge", pair.BridgeEnd.Master, "network_id", pair.NetworkID,
 				"ifindex", pair.BridgeEnd.Index, "peer_ifindex", pair.Peer.Index)
 		})
-		if err != nil {
-			if previousCleanupError == nil || err.Error() != previousCleanupError.Error() {
-				log.Error("orphan DHCP cleanup failed; observations reset and daemon will retry", "error", err)
-			}
-		} else {
+		if err == nil {
 			for _, pair := range result.Planned {
 				log.Info("would delete orphan DHCP veth pair", "interface", pair.BridgeEnd.Name,
 					"peer", pair.Peer.Name, "bridge", pair.BridgeEnd.Master, "network_id", pair.NetworkID)
 			}
 			logCleanupScan(log, result, dryRun)
 		}
-		previousCleanupError = err
+		previousCleanupError = logCleanupError(log, err, previousCleanupError)
 	}
 	if settings.OrphanCleanup.Enabled {
 		cleaner = &orphanCleaner{docker: docker, links: links, minAge: settings.OrphanCleanup.minAge, dryRun: dryRun}

@@ -72,8 +72,12 @@ func TestDockerErrors(t *testing.T) {
 				w.WriteHeader(code)
 				io.WriteString(w, "not-json")
 			})
-			if _, err := d.containers(context.Background()); err == nil {
+			_, err := d.containers(context.Background())
+			if err == nil {
 				t.Fatal("Docker failure hidden")
+			}
+			if code != http.StatusOK && !dockerStatus(err, code) {
+				t.Fatalf("Docker HTTP status unavailable to discovery diagnostics: %v", err)
 			}
 		})
 	}
