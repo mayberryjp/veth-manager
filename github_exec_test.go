@@ -6,10 +6,13 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 type githubCommandRecord struct {
@@ -24,6 +27,15 @@ func init() {
 	if os.Getenv("VETH_GITHUB_TEST_EXEC") != "1" {
 		return
 	}
+	if os.Getenv("VETH_GITHUB_TEST_CHILD") == "1" {
+		pids, err := json.Marshal([]int{os.Getppid(), os.Getpid()})
+		ready := os.Getenv("VETH_GITHUB_TEST_RECORD") + ".child"
+		if err != nil || os.WriteFile(ready+".tmp", pids, 0600) != nil || os.Rename(ready+".tmp", ready) != nil {
+			os.Exit(82)
+		}
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	}
 	dir, _ := os.Getwd()
 	record := githubCommandRecord{Args: os.Args[1:], Dir: dir, Env: os.Environ()}
 	file, err := os.OpenFile(os.Getenv("VETH_GITHUB_TEST_RECORD"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
@@ -34,6 +46,16 @@ func init() {
 	_ = file.Close()
 	if err != nil {
 		os.Exit(81)
+	}
+	if phase := os.Getenv("VETH_GITHUB_TEST_BLOCK_PHASE"); phase != "" && slices.Contains(os.Args[1:], phase) {
+		child := exec.Command(os.Args[0])
+		child.Env = append(os.Environ(), "VETH_GITHUB_TEST_CHILD=1")
+		child.Stdout, child.Stderr = os.Stdout, os.Stderr
+		if err := child.Start(); err != nil {
+			os.Exit(83)
+		}
+		_ = child.Wait()
+		os.Exit(0)
 	}
 	if os.Getenv("VETH_GITHUB_TEST_FAIL") == "1" {
 		_, _ = os.Stderr.WriteString("fake-sensitive-compose-output")
@@ -103,7 +125,7 @@ func testGitHubComposeInvocation(t *testing.T, config, seconds string) {
 		"--file", filepath.Join(snapshot, "deploy", "compose.yaml")}
 	for _, action := range [][]string{
 		{"config", "--quiet"},
-		{"up", "--detach", "--force-recreate", "--pull", "always", "--build", "--wait", "--wait-timeout", seconds},
+		{"up", "--detach", "--force-recreate", "--pull", "never", "--no-build", "--wait", "--wait-timeout", seconds},
 	} {
 		var record githubCommandRecord
 		if err := decoder.Decode(&record); err != nil {

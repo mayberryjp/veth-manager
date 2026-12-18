@@ -313,6 +313,8 @@ func (d *githubDeployer) run(ctx context.Context, dryRun bool) error {
 		}
 		cancel()
 		if err != nil {
+			d.log.Error("GitHub Compose project failed; deployment remains pending for retry",
+				"project", project.Name, "error", err)
 			failures = append(failures, fmt.Errorf("GitHub project %s: %w", project.Name, err))
 		}
 	}
@@ -611,20 +613,20 @@ func (d *githubDeployer) applyCompose(ctx context.Context, project githubProject
 	// dependencies, needed only when GitHub deployment is enabled.
 	for _, action := range [][]string{
 		{"config", "--quiet"},
-		{"up", "--detach", "--force-recreate", "--pull", "always", "--build", "--wait", "--wait-timeout",
+		{"up", "--detach", "--force-recreate", "--pull", "never", "--no-build", "--wait", "--wait-timeout",
 			strconv.FormatInt(int64(d.settings.waitTimeout/time.Second), 10)},
 	} {
 		args := append(append([]string(nil), base...), action...)
 		command := exec.CommandContext(ctx, d.settings.DockerExecutable, args...)
 		command.Dir = composeDir
 		command.Env = githubDockerEnvironment(os.Environ())
+		configureGitHubCommand(command)
 		// Compose output can include interpolated secrets. Discard rather than
 		// buffering it, logging it, or embedding it in an error.
-		command.Stdout = io.Discard
-		command.Stderr = io.Discard
+		// Nil streams use the null device, not pipes a plugin could keep open.
 		if err := command.Run(); err != nil {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return fmt.Errorf("Docker Compose %s canceled: %w", action[0], ctx.Err())
 			}
 			var exit *exec.ExitError
 			if errors.As(err, &exit) {

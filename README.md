@@ -598,18 +598,22 @@ Install the official Docker CLI and Docker Compose plugin on the worker host,
 and set `docker_executable` if the executable is not on its PATH. These are
 optional dependencies of this feature only. The worker directly launches
 Compose without a shell; it never runs `git` or `systemctl`. The deployment
-uses the same Docker `endpoint` as the other controllers. Configure registry
-access separately when using private images; the GitHub token is not a
-container-registry credential.
+uses the same Docker `endpoint` as the other controllers. Preload service images
+on that Docker host, pulling or building them separately with any required
+registry credentials. The GitHub token is not a container-registry credential.
 
 `compose_wait_timeout` controls Compose's readiness wait (`--wait-timeout`).
 It defaults to `2m` and accepts durations of at least `1s` in whole seconds,
 such as `5m` or `1m30s`. Increase it for long health-check intervals or slow
 startup. The separate `deployment_timeout` (default `10m`) caps the whole
-project check, including downloads, validation, image pulls/builds, and readiness
+project check, including GitHub downloads, validation, container recreation, and readiness
 waiting; allow enough headroom or that overall limit will end the operation
 first. Changing either timeout does not itself trigger a deployment, but takes
 effect for future deployments and pending retries after restarting the worker.
+On Linux, timeout or worker cancellation kills the Docker CLI and its Compose
+plugin process group. Output goes directly to the null device so inherited
+output streams cannot hold up cancellation. This does not roll back container
+changes or Docker daemon work already accepted.
 
 On the first enabled check, the project is deployed. On later checks:
 
@@ -617,10 +621,21 @@ On the first enabled check, the project is deployed. On later checks:
 2. Compare the watched Compose file's bytes with its last successfully applied
    content hash. A new commit elsewhere in the repository does not redeploy.
 3. If changed, validate the Compose project, then apply it using Compose
-   `up --detach --force-recreate --pull always --build --wait`.
+   `up --detach --force-recreate --pull never --no-build --wait`.
 4. Persist the successful content hash only after deployment succeeds.
    Download, validation, deployment and state-write failures are logged and
    retried at later checks.
+
+Redeployment uses only locally cached images: it never pulls images or builds
+them, even when the Compose file requests a build or a different pull policy.
+If a required image is missing, deployment fails and remains pending for retry.
+Preload new or updated images separately before deploying their Compose changes.
+Cached mutable tags such as `latest` are not refreshed by the worker.
+GitHub polling and repository snapshot downloads still require network access.
+
+Each project failure is logged immediately with its project name, before the
+next project is checked. The end-of-pass error summary is also retained.
+Compose output remains suppressed because it can contain interpolated secrets.
 
 A pending deployment is recorded before Compose can mutate Docker. If a
 deployment fails partially and GitHub reverts to the previously successful
@@ -631,10 +646,10 @@ change. Restarting an existing container alone cannot apply changed Compose
 configuration. Image-tag changes in the registry, changes to other repository
 files and application source changes **do not trigger deployment** unless the
 watched Compose file also changes. When it does, deployment uses the complete
-new repository snapshot, including relative environment files and build inputs.
+new repository snapshot, including relative environment files and bind-mount inputs.
 Compose resolves relative inputs from the directory containing the Compose file.
 
-Repositories must be trusted: Compose definitions and builds can exercise
+Repositories must be trusted: Compose definitions can exercise
 root-equivalent Docker access. Archives containing symlinks, hardlinks, special
 files or path traversal are rejected; submodule contents are not fetched.
 Archives are limited to 128 MiB compressed, 512 MiB decompressed and 20,000

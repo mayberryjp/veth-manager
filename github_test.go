@@ -139,6 +139,55 @@ func TestGitHubDeploymentAndStateFailuresRetry(t *testing.T) {
 	}
 }
 
+func TestGitHubLogsProjectFailureBeforeNextProject(t *testing.T) {
+	for _, discovery := range []bool{false, true} {
+		name := "explicit"
+		if discovery {
+			name = "discovered"
+		}
+		t.Run(name, func(t *testing.T) {
+			var d *githubDeployer
+			first := "app"
+			if discovery {
+				d, _, _, _ = githubDirectoryTestDeployer(t)
+				first = "homeassistant"
+			} else {
+				d, _, _ = githubTestDeployer(t)
+				second := d.settings.Projects[0]
+				second.Name = "later"
+				d.settings.Projects = append(d.settings.Projects, second)
+			}
+			var output bytes.Buffer
+			d.log = slog.New(slog.NewJSONHandler(&output, nil))
+			failure := errors.New("injected deployment failure")
+			calls := 0
+			d.apply = func(_ context.Context, project githubProject, _ string) error {
+				calls++
+				if project.Name == first {
+					return failure
+				}
+				var entry struct {
+					Level   string `json:"level"`
+					Message string `json:"msg"`
+					Project string `json:"project"`
+					Error   string `json:"error"`
+				}
+				if err := json.NewDecoder(&output).Decode(&entry); err != nil {
+					t.Fatalf("project failure not logged before next deployment: %v", err)
+				}
+				if entry.Level != "ERROR" || entry.Project != first || entry.Error != failure.Error() ||
+					entry.Message != "GitHub Compose project failed; deployment remains pending for retry" {
+					t.Fatalf("unexpected project failure log: %+v", entry)
+				}
+				return nil
+			}
+			if err := d.run(context.Background(), false); !errors.Is(err, failure) || calls != 2 {
+				t.Fatalf("failure aggregation or subsequent project changed: calls=%d, err=%v", calls, err)
+			}
+		})
+	}
+}
+
 func TestGitHubDryRunDoesNotDeployOrWriteState(t *testing.T) {
 	d, _, _ := githubTestDeployer(t)
 	d.apply = func(context.Context, githubProject, string) error {
