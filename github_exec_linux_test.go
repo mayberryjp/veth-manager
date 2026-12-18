@@ -103,7 +103,8 @@ func TestGitHubComposeCancellationStopsPlugin(t *testing.T) {
 				stoppedBy := time.Now().Add(time.Second)
 				for {
 					status, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pids[1]), "status"))
-					if errors.Is(err, os.ErrNotExist) || err == nil && strings.Contains(string(status), "State:\tZ") {
+					if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) ||
+						err == nil && strings.Contains(string(status), "State:\tZ") {
 						break
 					}
 					if err != nil {
