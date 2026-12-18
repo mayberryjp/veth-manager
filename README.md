@@ -505,6 +505,48 @@ api_token: "YOUR_GITHUB_API_TOKEN"
 check_interval: 5m
 deployment_timeout: 10m
 docker_executable: docker
+repository: mayberryjp/dockercompose
+ref: main
+directory: house
+```
+
+This discovers independent Compose projects directly inside the selected host
+folder (`house` in this example). It checks regular `.yml` and `.yaml` files
+with a top-level `services` mapping; other YAML files are supporting inputs,
+not deployment entrypoints. Subdirectories and other hosts are not scanned.
+New Compose files are picked up automatically on the next check. Removing a
+file does **not** stop or delete its existing containers. A missing directory,
+invalid YAML, or a directory with no Compose files is reported as an error.
+
+Each discovered project's name is its literal top-level Compose `name`, if
+present, otherwise its filename without the extension. For example,
+`house/mosquitto.yml` defaults to project `mosquitto`. Names must be lowercase
+Compose project names; interpolated names such as `${PROJECT}` are not supported.
+**Match the project names already used on your Docker host before enabling**:
+a different name can create another stack or conflict with existing containers.
+You can inspect existing project labels with:
+
+```bash
+docker ps -a --format '{{.Names}}\t{{.Label "com.docker.compose.project"}}'
+```
+
+Set `dry_run: true` in `manager.yaml` to preview discovered names and file paths
+in the journal without deploying (this also disables other worker mutations).
+Restart the worker after configuration changes. Folder discovery downloads
+one full repository snapshot per revision and shares it between projects.
+Each file retains independent deployment state: changing one does not redeploy
+the other files. Discovery errors and duplicate project names are rejected
+before any projects are deployed during that check.
+
+Alternatively, list projects explicitly; this also lets you supply an existing
+project name without modifying its Compose file:
+
+```yaml
+enabled: true
+api_token: "YOUR_GITHUB_API_TOKEN"
+check_interval: 5m
+deployment_timeout: 10m
+docker_executable: docker
 projects:
   - name: my-app
     repository: owner/repo
@@ -516,6 +558,8 @@ Use the existing Compose project name when adopting a deployed project;
 a different name can create a separate stack. `ref` selects a branch, tag or
 commit. `compose_file` is a repository-relative path; nested directories work.
 Each project watches one Compose file. Project names must be unique.
+Explicit entries may be combined with folder discovery, but all project names
+must be unique across both. Do not list the same project twice.
 
 Use a fine-grained GitHub API token granting **Contents: read** for only the
 selected repositories. This uses HTTPS API authentication, not SSH keys.

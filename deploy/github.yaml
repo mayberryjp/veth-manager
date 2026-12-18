@@ -9,12 +9,23 @@ deployment_timeout: 10m
 # Requires the official Docker CLI with the Docker Compose plugin.
 docker_executable: docker
 
+# Discover independent Compose projects directly inside one host folder.
+# New Compose files are picked up automatically; nested folders are not scanned.
+# Only .yml/.yaml files with a services mapping are deployment entrypoints.
+# Project name: literal top-level Compose name, otherwise the filename stem.
+# Match existing Docker Compose project names before enabling to avoid new stacks.
+# repository: mayberryjp/dockercompose
+# ref: main
+# directory: house
+
 # The first check deploys. Later deployments require changed compose_file
 # contents, except retries/repairs of pending deployments. Unrelated commits skip.
 # Relative env_file, build, and config paths use the full repository snapshot.
 # Compose resolves relative inputs from the directory containing compose_file.
 # Symlinks and submodule contents are not supported.
 projects: []
+# Optional explicit projects can be used instead of or alongside discovery.
+# All explicit and discovered project names must be unique.
 #  - name: example
 #    repository: owner/repo
 #    ref: main

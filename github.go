@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 type githubState struct {
@@ -269,13 +271,38 @@ func (d *githubDeployer) run(ctx context.Context, dryRun bool) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	projects := append([]githubProject(nil), d.settings.Projects...)
+	var discovered []githubProject
+	var snapshot, revision string
+	if d.settings.Directory != "" {
+		var cleanup func()
+		var err error
+		discovered, snapshot, revision, cleanup, err = d.directoryProjects(ctx, dryRun)
+		if err != nil {
+			return fmt.Errorf("GitHub directory discovery: %w", err)
+		}
+		defer cleanup()
+		seen := make(map[string]bool)
+		for _, project := range append(append([]githubProject(nil), projects...), discovered...) {
+			if seen[project.Name] {
+				return fmt.Errorf("GitHub discovery requires unique project names; duplicate %s", project.Name)
+			}
+			seen[project.Name] = true
+		}
+	}
 	var failures []error
-	for _, project := range d.settings.Projects {
+	explicitCount := len(projects)
+	for i, project := range append(projects, discovered...) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		check, cancel := context.WithTimeout(ctx, d.settings.timeout)
-		err := d.checkProject(check, project, dryRun)
+		var err error
+		if i >= explicitCount {
+			err = d.checkProjectSnapshot(check, project, revision, snapshot, dryRun)
+		} else {
+			err = d.checkProject(check, project, dryRun)
+		}
 		cancel()
 		if err != nil {
 			failures = append(failures, fmt.Errorf("GitHub project %s: %w", project.Name, err))
@@ -285,6 +312,14 @@ func (d *githubDeployer) run(ctx context.Context, dryRun bool) error {
 }
 
 func (d *githubDeployer) checkProject(ctx context.Context, project githubProject, dryRun bool) error {
+	revision, err := d.revision(ctx, project)
+	if err != nil {
+		return err
+	}
+	return d.checkProjectSnapshot(ctx, project, revision, "", dryRun)
+}
+
+func (d *githubDeployer) checkProjectSnapshot(ctx context.Context, project githubProject, revision, source string, dryRun bool) error {
 	identity := d.identity(project)
 	statePath := filepath.Join(d.settings.stateDir, identity+".json")
 	pendingPath := filepath.Join(d.settings.stateDir, identity+".pending")
@@ -299,18 +334,26 @@ func (d *githubDeployer) checkProject(ctx context.Context, project githubProject
 	if pending != nil && pending.Identity != identity {
 		return fmt.Errorf("GitHub pending deployment identity does not match project")
 	}
-	revision, err := d.revision(ctx, project)
-	if err != nil {
-		return err
-	}
 	if pending == nil && state != nil && state.Identity == identity && state.Revision == revision {
 		return nil
 	}
 	// A dry run may read GitHub but must not deploy or create persistent files.
 	// The archive is streamed into a private staging directory only for real runs.
 	if dryRun {
-		d.log.Info("GitHub revision requires content check", "project", project.Name, "dry_run", true)
+		d.log.Info("GitHub revision requires content check", "project", project.Name,
+			"compose_file", project.ComposeFile, "dry_run", true)
 		return nil
+	}
+	if source != "" {
+		hash, err := githubFileHash(filepath.Join(source, filepath.FromSlash(project.ComposeFile)))
+		if err != nil {
+			return err
+		}
+		if pending == nil && state != nil && state.Identity == identity && state.Hash == hash {
+			return nil
+		}
+		return d.deploySnapshot(ctx, project, source, statePath, pendingPath,
+			githubState{Identity: identity, Hash: hash, Revision: revision})
 	}
 	parent := filepath.Join(d.settings.stateDir, "workspaces", identity)
 	if err := os.MkdirAll(parent, 0700); err != nil {
@@ -361,12 +404,16 @@ func (d *githubDeployer) checkProject(ctx context.Context, project githubProject
 	}
 	// Never remove finalized snapshots, even on failure: a partial Compose up
 	// or a failed state write may already have containers bind-mounting them.
+	return d.deploySnapshot(ctx, project, snapshot, statePath, pendingPath,
+		githubState{Identity: identity, Hash: hash, Revision: revision})
+}
+
+func (d *githubDeployer) deploySnapshot(ctx context.Context, project githubProject, snapshot, statePath, pendingPath string, next githubState) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	// A failed up may already have changed Docker. Persist this before invoking
 	// Compose so a later source revert cannot incorrectly reuse the last success.
-	next := githubState{Identity: identity, Hash: hash, Revision: revision}
 	if err := saveGitHubStateLogged(pendingPath, next, d.log); err != nil {
 		return fmt.Errorf("mark GitHub deployment pending: %w", err)
 	}
@@ -379,8 +426,155 @@ func (d *githubDeployer) checkProject(ctx context.Context, project githubProject
 	if err := os.Remove(pendingPath); err != nil {
 		return fmt.Errorf("clear GitHub pending deployment failed")
 	}
-	d.log.Info("GitHub Compose deployment applied", "project", project.Name, "revision", revision)
+	d.log.Info("GitHub Compose deployment applied", "project", project.Name, "revision", next.Revision)
 	return nil
+}
+
+// Each direct child with a services mapping is an independent Compose project.
+// Supporting YAML files without services are not deployment entrypoints.
+func (d *githubDeployer) discoverProjects(snapshot string) ([]githubProject, error) {
+	folder := filepath.Join(snapshot, filepath.FromSlash(d.settings.Directory))
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		return nil, fmt.Errorf("read configured GitHub directory failed")
+	}
+	var projects []githubProject
+	for _, entry := range entries {
+		extension := filepath.Ext(entry.Name())
+		if entry.IsDir() || (extension != ".yaml" && extension != ".yml") {
+			continue
+		}
+		file, err := os.Open(filepath.Join(folder, entry.Name()))
+		if err != nil {
+			return nil, fmt.Errorf("read GitHub directory YAML failed")
+		}
+		var document yaml.Node
+		decoder := yaml.NewDecoder(file)
+		err = decoder.Decode(&document)
+		if err == nil {
+			if decoder.Decode(new(yaml.Node)) != io.EOF {
+				err = fmt.Errorf("multiple YAML documents")
+			}
+		}
+		closeErr := file.Close()
+		if err == io.EOF {
+			continue
+		}
+		if err != nil || closeErr != nil || len(document.Content) != 1 {
+			return nil, fmt.Errorf("invalid YAML in GitHub directory")
+		}
+		root := document.Content[0]
+		if root.Kind != yaml.MappingNode {
+			continue
+		}
+		name := strings.TrimSuffix(entry.Name(), extension)
+		services := false
+		var declaredName *yaml.Node
+		seen := make(map[string]bool)
+		for i := 0; i < len(root.Content); i += 2 {
+			key, value := root.Content[i], root.Content[i+1]
+			if key.Kind != yaml.ScalarNode || key.Tag != "!!str" || seen[key.Value] {
+				return nil, fmt.Errorf("GitHub directory YAML has invalid or duplicate keys")
+			}
+			seen[key.Value] = true
+			switch key.Value {
+			case "services":
+				if value.Kind != yaml.MappingNode || value.Tag != "!!map" {
+					return nil, fmt.Errorf("GitHub Compose services must be a mapping")
+				}
+				services = true
+			case "name":
+				declaredName = value
+			}
+		}
+		if !services {
+			continue
+		}
+		if declaredName != nil {
+			if declaredName.Kind != yaml.ScalarNode || declaredName.Tag != "!!str" {
+				return nil, fmt.Errorf("GitHub Compose name must be a literal string")
+			}
+			name = declaredName.Value
+		}
+		if !githubProjectName.MatchString(name) {
+			return nil, fmt.Errorf("GitHub discovered project name must be a literal lowercase Compose project name")
+		}
+		projects = append(projects, githubProject{Name: name, Repository: d.settings.Repository,
+			Ref: d.settings.Ref, ComposeFile: d.settings.Directory + "/" + entry.Name()})
+	}
+	if len(projects) == 0 {
+		return nil, fmt.Errorf("configured GitHub directory contains no Compose files")
+	}
+	return projects, nil
+}
+
+func (d *githubDeployer) directoryProjects(ctx context.Context, dryRun bool) ([]githubProject, string, string, func(), error) {
+	check, cancel := context.WithTimeout(ctx, d.settings.timeout)
+	defer cancel()
+	project := githubProject{Repository: d.settings.Repository, Ref: d.settings.Ref}
+	revision, err := d.revision(check, project)
+	if err != nil {
+		return nil, "", "", nil, err
+	}
+	// Directory snapshots are shared by all projects, but never by different
+	// sources. Finalize them atomically before any Compose call can use them.
+	source, _ := json.Marshal([]string{d.settings.Repository, d.settings.Ref, d.settings.Directory})
+	digest := sha256.Sum256(source)
+	parent := filepath.Join(d.settings.stateDir, "workspaces", "directories", hex.EncodeToString(digest[:]))
+	snapshot := filepath.Join(parent, revision)
+	noop := func() {}
+	if !dryRun {
+		if _, err := os.Stat(snapshot); err == nil {
+			projects, err := d.discoverProjects(snapshot)
+			return projects, snapshot, revision, noop, err
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, "", "", nil, fmt.Errorf("inspect GitHub directory snapshot failed")
+		}
+		if err := os.MkdirAll(parent, 0700); err != nil {
+			return nil, "", "", nil, fmt.Errorf("create GitHub directory workspace failed")
+		}
+	} else {
+		parent = ""
+	}
+	stage, err := os.MkdirTemp(parent, ".github-directory-")
+	if err != nil {
+		return nil, "", "", nil, fmt.Errorf("create GitHub directory staging failed")
+	}
+	cleanup := func() {
+		if err := d.cleanup(stage); err != nil {
+			d.log.Warn("GitHub directory staging cleanup failed")
+		}
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			cleanup()
+		}
+	}()
+	response, err := d.request(check, "/repos/"+project.Repository+"/tarball/"+revision)
+	if err != nil {
+		return nil, "", "", nil, err
+	}
+	err = extractGitHubArchive(response.Body, stage)
+	response.Body.Close()
+	if err != nil {
+		return nil, "", "", nil, err
+	}
+	projects, err := d.discoverProjects(stage)
+	if err != nil {
+		return nil, "", "", nil, err
+	}
+	if dryRun {
+		keep = true
+		return projects, stage, revision, cleanup, nil
+	}
+	if err := os.Chmod(stage, 0755); err != nil {
+		return nil, "", "", nil, fmt.Errorf("set GitHub directory snapshot permissions failed")
+	}
+	if err := os.Rename(stage, snapshot); err != nil {
+		return nil, "", "", nil, fmt.Errorf("finalize GitHub directory snapshot failed")
+	}
+	return projects, snapshot, revision, noop, nil
 }
 
 func githubDockerEnvironment(environ []string) []string {

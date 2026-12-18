@@ -62,7 +62,15 @@ func TestGitHubConfigRejectsUnsafeOrAmbiguousInput(t *testing.T) {
 		"repository URL":   "projects:\n  - name: app\n    repository: https://github.com/example/app\n",
 		"duplicate names":  validProject + "  - name: app\n    repository: example/other\n",
 		"yaml alias":       "api_token: &token fake\ncheck_interval: *token\n",
+		"directory alone":  "directory: house\n",
+		"repository alone": "repository: owner/repo\n",
+		"ref alone":        "ref: main\n",
+		"directory escape": "repository: owner/repo\ndirectory: ../house\n",
+		"directory root":   "repository: owner/repo\ndirectory: /house\n",
+		"directory URL":    "repository: https://github.com/owner/repo\ndirectory: house\n",
+		"directory ref":    "repository: owner/repo\ndirectory: house\nref: 'bad ref'\n",
 	}
+
 	for _, compose := range []string{"../compose.yaml", "/compose.yaml", `C:\compose.yaml`,
 		`dir\compose.yaml`, "dir/../compose.yaml", "./compose.yaml", "dir//compose.yaml"} {
 		cases["path "+compose] = validProject + "    compose_file: '" + compose + "'\n"
@@ -77,6 +85,20 @@ func TestGitHubConfigRejectsUnsafeOrAmbiguousInput(t *testing.T) {
 				t.Fatal("invalid configuration accepted")
 			}
 		})
+	}
+}
+
+func TestGitHubDirectoryConfig(t *testing.T) {
+	filename := filepath.Join(t.TempDir(), "github.yaml")
+	if err := os.WriteFile(filename, []byte("enabled: true\napi_token: fake\nrepository: mayberryjp/dockercompose\ndirectory: house\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := loadGitHubConfig(filename, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settings.Ref != "main" || settings.Directory != "house" || len(settings.Projects) != 0 {
+		t.Fatalf("unexpected directory settings: %+v", settings)
 	}
 }
 

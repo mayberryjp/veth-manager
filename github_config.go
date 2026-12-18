@@ -24,6 +24,9 @@ type githubConfig struct {
 	CheckInterval     string          `yaml:"check_interval"`
 	DeploymentTimeout string          `yaml:"deployment_timeout"`
 	DockerExecutable  string          `yaml:"docker_executable"`
+	Repository        string          `yaml:"repository"`
+	Ref               string          `yaml:"ref"`
+	Directory         string          `yaml:"directory"`
 	Projects          []githubProject `yaml:"projects"`
 	interval          time.Duration
 	timeout           time.Duration
@@ -113,6 +116,7 @@ func loadGitHubConfig(filename string, explicit bool) (githubConfig, error) {
 	if err := githubMapping(root, map[string]string{
 		"enabled": "!!bool", "api_token": "!!str", "check_interval": "!!str",
 		"deployment_timeout": "!!str", "docker_executable": "!!str", "projects": "!!seq",
+		"repository": "!!str", "ref": "!!str", "directory": "!!str",
 	}); err != nil {
 		return c, err
 	}
@@ -138,11 +142,22 @@ func (c *githubConfig) validate() error {
 	if strings.TrimSpace(c.DockerExecutable) == "" || strings.ContainsRune(c.DockerExecutable, '\x00') {
 		return fmt.Errorf("GitHub docker_executable must not be empty")
 	}
-	if c.Enabled && (strings.TrimSpace(c.APIToken) == "" || len(c.Projects) == 0) {
-		return fmt.Errorf("enabled GitHub deployment requires api_token and projects")
+	if c.Enabled && (strings.TrimSpace(c.APIToken) == "" || (len(c.Projects) == 0 && c.Directory == "")) {
+		return fmt.Errorf("enabled GitHub deployment requires api_token and projects or a repository directory")
 	}
 	if strings.ContainsAny(c.APIToken, "\r\n") {
 		return fmt.Errorf("GitHub api_token must not contain newlines")
+	}
+	if c.Repository != "" || c.Directory != "" || c.Ref != "" {
+		if !githubRepository.MatchString(c.Repository) || !githubRelativePath(c.Directory) {
+			return fmt.Errorf("GitHub folder discovery requires repository owner/repo and a repository-relative directory without traversal")
+		}
+		if c.Ref == "" {
+			c.Ref = "main"
+		}
+		if !githubValidRef(c.Ref) {
+			return fmt.Errorf("GitHub directory ref is invalid")
+		}
 	}
 	seen := make(map[string]bool)
 	for i := range c.Projects {
@@ -160,9 +175,7 @@ func (c *githubConfig) validate() error {
 		if !githubRepository.MatchString(p.Repository) {
 			return fmt.Errorf("GitHub project repository must be owner/repo")
 		}
-		if len(p.Ref) > 1024 || strings.ContainsFunc(p.Ref, func(r rune) bool {
-			return unicode.IsControl(r) || unicode.IsSpace(r)
-		}) {
+		if !githubValidRef(p.Ref) {
 			return fmt.Errorf("GitHub project ref is invalid")
 		}
 		if !githubRelativePath(p.ComposeFile) {
@@ -170,4 +183,10 @@ func (c *githubConfig) validate() error {
 		}
 	}
 	return nil
+}
+
+func githubValidRef(ref string) bool {
+	return len(ref) <= 1024 && !strings.ContainsFunc(ref, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.IsSpace(r)
+	})
 }

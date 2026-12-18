@@ -358,4 +358,194 @@ func TestGitHubDockerEnvironmentStripsOverrides(t *testing.T) {
 	if want := []string{"PATH=/bin", "OTHER=ok"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("unexpected sanitized Docker environment: %v", got)
 	}
+
+}
+
+func githubDirectoryTestDeployer(t *testing.T) (*githubDeployer, *string, *map[string]string, *int) {
+	t.Helper()
+	revision := strings.Repeat("a", 40)
+	files := map[string]string{
+		"house/mqtt.yml":           "services:\n  mqtt:\n    image: example:mqtt\n",
+		"house/ha.yaml":            "name: homeassistant\nservices:\n  ha:\n    image: example:ha\n",
+		"house/settings.yaml":      "name: 42\nsetting: true\n",
+		"house/README.md":          "not a Compose file",
+		"house/nested/hidden.yml":  "services: {}\n",
+		"office/not-this-host.yml": "services: {}\n",
+	}
+	downloads := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer fake-test-token" {
+			t.Error("directory request missing configured API token")
+		}
+		switch r.URL.Path {
+		case "/repos/owner/repo/commits/main":
+			_ = json.NewEncoder(w).Encode(map[string]string{"sha": revision})
+		case "/repos/owner/repo/tarball/" + revision:
+			downloads++
+			var entries []githubTestEntry
+			for name, body := range files {
+				entries = append(entries, githubTestEntry{name: "root/" + name, body: body})
+			}
+			_, _ = w.Write(githubTestArchive(t, entries...))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	settings := githubConfig{Enabled: true, APIToken: "fake-test-token",
+		CheckInterval: "5m", DeploymentTimeout: "10m", DockerExecutable: "docker",
+		Repository: "owner/repo", Directory: "house", stateDir: filepath.Join(t.TempDir(), "state")}
+	d, err := newGitHubDeployer(settings, "unix:///var/run/docker.sock",
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.apiBase, d.client = server.URL, server.Client()
+	return d, &revision, &files, &downloads
+}
+
+func TestGitHubDirectoryDiscoversAndTracksProjectsIndependently(t *testing.T) {
+	d, revision, files, downloads := githubDirectoryTestDeployer(t)
+	var applied []string
+	d.apply = func(_ context.Context, project githubProject, snapshot string) error {
+		if project.ComposeFile != "house/ha.yaml" && project.ComposeFile != "house/mqtt.yml" &&
+			project.ComposeFile != "house/new.yml" {
+			t.Fatalf("unexpected discovered Compose file: %s", project.ComposeFile)
+		}
+		if _, err := os.Stat(filepath.Join(snapshot, "house", "settings.yaml")); err != nil {
+			t.Fatal("supporting files missing from shared snapshot")
+		}
+		applied = append(applied, project.Name)
+		return nil
+	}
+	check := func(want []string) {
+		t.Helper()
+		applied = nil
+		if err := d.run(context.Background(), false); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(applied, want) {
+			t.Fatalf("deployed %v, want %v", applied, want)
+		}
+	}
+	check([]string{"homeassistant", "mqtt"})
+	check(nil)
+	if *downloads != 1 {
+		t.Fatalf("expected one shared archive download, got %d", *downloads)
+	}
+	*revision = strings.Repeat("b", 40)
+	(*files)["office/not-this-host.yml"] += "# unrelated change\n"
+	check(nil)
+	*revision = strings.Repeat("c", 40)
+	(*files)["house/mqtt.yml"] += "# changed\n"
+	check([]string{"mqtt"})
+	*revision = strings.Repeat("d", 40)
+	(*files)["house/new.yml"] = "services:\n  new:\n    image: example:new\n"
+	delete(*files, "house/ha.yaml")
+	check([]string{"new"})
+	restarted, err := newGitHubDeployer(d.settings, d.endpoint, d.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.apiBase, restarted.client = d.apiBase, d.client
+	restarted.apply = func(context.Context, githubProject, string) error {
+		t.Fatal("successful discovered projects redeployed after restart")
+		return nil
+	}
+	if err := restarted.run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if *downloads != 4 {
+		t.Fatalf("downloaded %d archives, want one per revision", *downloads)
+	}
+}
+
+func TestGitHubDirectoryRetriesOnlyFailedProjectIncludingSourceRevert(t *testing.T) {
+	d, revision, files, _ := githubDirectoryTestDeployer(t)
+	calls := make(map[string]int)
+	fail := false
+	d.apply = func(_ context.Context, project githubProject, _ string) error {
+		calls[project.Name]++
+		if fail && project.Name == "homeassistant" {
+			return errors.New("injected partial failure")
+		}
+		return nil
+	}
+	if err := d.run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	original := (*files)["house/ha.yaml"]
+	*revision = strings.Repeat("b", 40)
+	(*files)["house/ha.yaml"] += "# update\n"
+	(*files)["house/mqtt.yml"] += "# update\n"
+	fail = true
+	if err := d.run(context.Background(), false); err == nil {
+		t.Fatal("directory project failure ignored")
+	}
+	fail = false
+	*revision = strings.Repeat("c", 40)
+	(*files)["house/ha.yaml"] = original
+	if err := d.run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if calls["homeassistant"] != 3 || calls["mqtt"] != 2 {
+		t.Fatalf("unexpected per-project retry counts: %v", calls)
+	}
+}
+
+func TestGitHubDirectoryRejectsAmbiguousDiscoveryBeforeDeploying(t *testing.T) {
+	for _, invalid := range []string{"duplicate discovered", "duplicate explicit", "invalid YAML",
+		"invalid services", "interpolated name", "multiple documents", "missing directory", "no Compose"} {
+		t.Run(invalid, func(t *testing.T) {
+			d, _, files, _ := githubDirectoryTestDeployer(t)
+			switch invalid {
+			case "duplicate discovered":
+				(*files)["house/mqtt.yaml"] = "services: {}\n"
+			case "duplicate explicit":
+				d.settings.Projects = []githubProject{{Name: "mqtt", Repository: "owner/other",
+					Ref: "main", ComposeFile: "compose.yaml"}}
+			case "invalid YAML":
+				(*files)["house/bad.yml"] = "services: ["
+			case "invalid services":
+				(*files)["house/bad.yml"] = "services: invalid\n"
+			case "interpolated name":
+				(*files)["house/bad.yml"] = "name: ${PROJECT}\nservices: {}\n"
+			case "multiple documents":
+				(*files)["house/bad.yml"] = "services: {}\n---\nservices: {}\n"
+			case "missing directory":
+				d.settings.Directory = "missing"
+			case "no Compose":
+				delete(*files, "house/mqtt.yml")
+				delete(*files, "house/ha.yaml")
+			}
+			d.apply = func(context.Context, githubProject, string) error {
+				t.Fatal("invalid discovery mutated Docker")
+				return nil
+			}
+			if err := d.run(context.Background(), false); err == nil {
+				t.Fatal("invalid directory discovery accepted")
+			}
+		})
+	}
+}
+
+func TestGitHubDirectoryDryRunDiscoversWithoutPersistentWrites(t *testing.T) {
+	d, _, _, _ := githubDirectoryTestDeployer(t)
+	var output bytes.Buffer
+	d.log = slog.New(slog.NewTextHandler(&output, nil))
+	d.apply = func(context.Context, githubProject, string) error {
+		t.Fatal("directory dry run deployed")
+		return nil
+	}
+	if err := d.run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(d.settings.stateDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("directory dry run created persistent data")
+	}
+	for _, file := range []string{"house/ha.yaml", "house/mqtt.yml"} {
+		if !strings.Contains(output.String(), file) {
+			t.Fatalf("dry run did not report discovered project %s", file)
+		}
+	}
 }
