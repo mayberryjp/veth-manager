@@ -228,8 +228,8 @@ command-line switches**. For a different configuration directory, set
 configuration are read from sibling `docker.yaml`, `ipfix.yaml`, `firewall.yaml`
 and `github.yaml` files. This environment variable only locates configuration;
 all settings and one-shot operations are specified in YAML.
-**Renaming and orphan deletion are both disabled unless explicitly enabled.**
-An absent default file keeps both disabled; an explicitly selected missing file,
+**Renaming, static FDB entries, and orphan deletion are disabled unless explicitly enabled.**
+An absent default file keeps them disabled; an explicitly selected missing file,
 unreadable file, or invalid configuration fails startup. YAML only: unknown and
 duplicate keys, wrong types, nulls, aliases, and multiple documents are rejected.
 Restart the service after changing configuration; it is not hot-reloaded.
@@ -240,13 +240,16 @@ The Debian package installs this administrator-preserved configuration:
 renaming:
   enabled: false
 
+static_fdb:
+  enabled: false
+
 orphan_cleanup:
   enabled: false
   interval: 5m
   min_age: 10m
 ```
 
-Set either `enabled` to `true` independently. `renaming.enabled` gates all
+Set each `enabled` to `true` independently. `renaming.enabled` gates all
 primary and alternative-name mutations, including primary-repair state changes
 and stale-name reclamation. `renaming.mode` selects the naming strategy but does not
 enable it. Existing interface names are not undone when renaming is disabled.
@@ -1389,7 +1392,7 @@ Authorization: Bearer <token>
 ```
 
 `timestamp` is the packet event time in UTC RFC3339 with up to nanosecond
-precision. Each event gets a UUID v4 `event_id`, retained across retries.
+precision. Each event gets a UUID v4 `event_id`.
 `action` is `DROP` or `WOULD_DROP`; direction uses the same host-veth meanings
 as enforcement (`ingress`: container to network; `egress`: network to container).
 `ip_version` is 4 or 6 and `protocol` is the numeric IP protocol. Missing IP
@@ -1416,7 +1419,7 @@ timestamps and unique UUIDs. Every 60 minutes from exporter startup, the
 current buffer is moved to the delivery queue and cleared; known patterns
 remain. Each hourly upload contains only that window's occurrences, never
 cumulative historical counts. Separate windows are not combined in a request.
-Failed deliveries remain queued independently of the next hour's buffer.
+Failed deliveries are discarded rather than requeued.
 At 80% of either queue budget below, buffered occurrences are sent early to
 the HTTP receiver instead of waiting for the hour. A window may therefore
 arrive in multiple batches, still without mixing separate windows.
@@ -1425,15 +1428,15 @@ The firewall YAML accepts these positive integer limits (shown with defaults):
 
 ```yaml
 drop_http_max_bytes: 67108864 # 64 MiB of encoded JSON payloads.
-drop_http_max_events: 65536  # Buffered + pending, including in-flight retries.
+drop_http_max_events: 65536  # Buffered + pending, including in-flight requests.
 drop_http_max_patterns: 65536
 ```
 
 The byte and event budgets are shared by buffered and pending deliveries;
 moving events into the delivery queue does not free capacity. Successful
-delivery or permanent rejection releases that capacity. If the receiver
+delivery or a failed request releases that capacity. If the receiver
 cannot keep up and either hard cap is reached, incoming events are discarded
-(drop-newest), preserving queued events and retry identities. An individual
+(drop-newest), preserving queued events. An individual
 event larger than the byte budget is also discarded. These losses are reported
 through the existing cumulative `discarded_events` errors in daemon polling
 and shutdown; local logging and firewall enforcement are unaffected.
@@ -1446,14 +1449,11 @@ Restart the daemon after changing these limits.
 
 Requests contain 1-500 events and at most 2 MiB of JSON. `204 No Content`
 acknowledges the entire batch; the receiver should reject invalid batches
-atomically. `413` causes splitting into smaller batches; a single rejected
-event is discarded with an error. Network failures, timeouts, `429` and `5xx`
-are retried with exponential backoff (1-30 seconds), honoring a longer
-`Retry-After` delay in seconds or HTTP-date form. All other statuses, including
-`400`, `401`, `403`, redirects and unexpected `2xx`, discard that batch with
-an explicit error. The receiver should deduplicate by `event_id`, since a
-lost acknowledgement can cause duplicate delivery.
-Retries preserve the encoded events, including their IDs and timestamps.
+atomically. Every failed request, including network failures, timeouts,
+`413`, `429`, `5xx`, redirects and unexpected `2xx`, discards the entire batch
+with an explicit error. Failed requests are not retried or split, and
+`Retry-After` is ignored. A timed-out batch may already have reached the
+receiver, but is not sent again; batches that did not arrive are lost.
 The receiver uses original timestamps for pattern counts and first/last-seen
 times, but Live drops appears in arrival order, so buffered events appear when
 uploaded. Receiver retention remains 30 days from receipt.
@@ -1466,7 +1466,7 @@ the original HTTP Host header and HTTPS certificate hostname verification.
 New connections refresh expired results; existing keep-alive connections can
 remain in use. Canceled lookups are not cached. Known patterns, buffered events
 and pending deliveries are held only in memory within the limits above.
-Budget overflow, oversized events and permanent rejections are reported with
+Budget overflow, oversized events and failed requests are reported with
 a cumulative discarded-event count. Shutdown also queues the current partial
 hour and attempts to drain within the service's existing 2-second shutdown
 budget, reporting pending events it cannot deliver.
@@ -1705,6 +1705,42 @@ ignored. Keep names unique across the entire host, including alternative names.
 Compose replicas need distinct labels per container or they will conflict.
 Labels belong on the **container**, not the Docker network.
 
+### Static bridge forwarding entries
+
+To keep managed container endpoint MACs mapped to their host veths on their
+bridges, enable this globally in `/etc/veth-manager/manager.yaml`:
+
+```yaml
+static_fdb:
+  enabled: true
+```
+
+Restart the service after changing this setting. The default is false. When
+enabled, it applies to all managed bridge endpoints of all containers,
+including supported docker-net-dhcp bridge networks; no additional container
+label is needed. Managed endpoints are selected by their existing
+`host-veth-name` labels. Macvlan and other unsupported networks are not modified.
+VLAN-filtering bridges are currently rejected rather than guessing a VLAN.
+
+The daemon revalidates the Docker endpoint, peer, and bridge before using
+native rtnetlink to maintain a static forwarding entry for the container-side
+MAC. No shell command or additional container is needed. It refuses conflicting
+entries and leaves existing static entries it did not create untouched.
+Its ownership journal is `/var/lib/veth-manager/static-fdb.json`; keep this
+file so entries it created can be cleaned up when disabled or endpoints change.
+Do not let another FDB manager control the same bridge/MAC: Linux does not
+identify the creator of a static entry. Ownership records are not reused
+across host reboots.
+An interrupted mutation whose ownership cannot be confirmed is reported and
+left untouched for manual inspection. Dry runs do not change the FDB or
+write the journal. `static_fdb_requested` in the mapping snapshot denotes
+intent, not proof of successful installation; errors are reported in the
+daemon log.
+
+This prevents unknown-unicast flooding caused by aging of the selected
+endpoint's learned MAC entry; it does not prevent broadcast or multicast
+flooding, or flooding caused by a different destination MAC.
+
 Multiple network attachments:
 
 ```yaml
@@ -1908,6 +1944,7 @@ a different manager file and its sibling feature files. Restart to reload.
 | `manager.yaml` / `operation` | `daemon` | `daemon`, `once`, `sando-sync`, `sando-dump`, or `propose-rules` |
 | `manager.yaml` / `renaming.enabled` | `false` | Enable interface name changes |
 | `manager.yaml` / `renaming.mode` | `primary-repair` | `auto`/`alternative` avoid downtime; `primary` is strict |
+| `manager.yaml` / `static_fdb.enabled` | `false` | Maintain static bridge forwarding entries for all managed endpoints |
 | `manager.yaml` / `vnstat.enabled` | `true` | Optional reporting integration; `executable: auto` detects availability |
 | `manager.yaml` / `interval` | `30s` | Full reconciliation interval, at least `1s` |
 | `manager.yaml` / `mapping_file` | empty; packaged YAML sets `/run/veth-manager/mappings.json` | Atomic JSON output; parent must exist |

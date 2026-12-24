@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -98,7 +97,6 @@ type dropHTTPExporter struct {
 	window                           uint64
 	nextFlush                        time.Time
 	stopping                         bool
-	lastErr                          error
 	lost                             uint64
 	lossErr                          error
 }
@@ -391,7 +389,6 @@ func (e *dropHTTPExporter) complete(batch [][]byte, err error) {
 		e.pending = nil
 		e.windows = nil
 	}
-	e.lastErr = nil
 	if err != nil {
 		e.lost += uint64(len(batch))
 		e.lossErr = err
@@ -405,26 +402,15 @@ func (e *dropHTTPExporter) status() error {
 	if e.lost > 0 {
 		loss = fmt.Errorf("HTTP firewall drop delivery loss: discarded_events=%d; last_error=%w", e.lost, e.lossErr)
 	}
-	return errors.Join(e.lastErr, loss)
+	return loss
 }
 
-func dropRetryAfter(value string, now time.Time) time.Duration {
-	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil {
-		const maxSeconds = uint64((1<<63 - 1) / time.Second)
-		return time.Duration(min(seconds, maxSeconds)) * time.Second
-	}
-	if date, err := http.ParseTime(value); err == nil {
-		return max(0, date.Sub(now))
-	}
-	return 0
-}
-
-func (e *dropHTTPExporter) send(ctx context.Context, batch [][]byte) (int, time.Duration, error) {
+func (e *dropHTTPExporter) send(ctx context.Context, batch [][]byte) error {
 	body := append([]byte(dropHTTPPrefix), bytes.Join(batch, []byte(","))...)
 	body = append(body, dropHTTPSuffix...)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.url, bytes.NewReader(body))
 	if err != nil {
-		return 0, 0, fmt.Errorf("create HTTP firewall drop request: %w", err)
+		return fmt.Errorf("create HTTP firewall drop request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if e.token != "" {
@@ -432,16 +418,16 @@ func (e *dropHTTPExporter) send(ctx context.Context, batch [][]byte) (int, time.
 	}
 	response, err := e.client.Do(req)
 	if err != nil {
-		return 0, 0, fmt.Errorf("POST firewall drops: %w", err)
+		return fmt.Errorf("POST firewall drops: %w", err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusNoContent {
-		return response.StatusCode, 0, nil
+		return nil
 	}
 	// Bound response reads; error bodies may contain sensitive receiver details.
 	_, readErr := io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 	err = fmt.Errorf("POST firewall drops returned HTTP %d", response.StatusCode)
-	return response.StatusCode, dropRetryAfter(response.Header.Get("Retry-After"), time.Now()), errors.Join(err, readErr)
+	return errors.Join(err, readErr)
 }
 
 func (e *dropHTTPExporter) run(ctx context.Context) {
@@ -453,14 +439,12 @@ func (e *dropHTTPExporter) run(ctx context.Context) {
 		e.flushDueLocked(time.Now())
 		e.mu.Unlock()
 	}
-	limit, backoff := dropHTTPBatchLimit, time.Second
-	var batch [][]byte
 	for {
-		flush()
-		var stopping bool
-		if len(batch) == 0 {
-			batch, stopping = e.batch(limit)
+		if ctx.Err() != nil {
+			return
 		}
+		flush()
+		batch, stopping := e.batch(dropHTTPBatchLimit)
 		if len(batch) == 0 {
 			if stopping {
 				return
@@ -474,44 +458,11 @@ func (e *dropHTTPExporter) run(ctx context.Context) {
 				continue
 			}
 		}
-		status, retryAfter, err := e.send(ctx, batch)
+		err := e.send(ctx, batch)
+		e.complete(batch, err)
 		if ctx.Err() != nil {
 			return
 		}
-		if err == nil {
-			e.complete(batch, nil)
-			batch = nil
-			backoff = time.Second
-			continue
-		}
-		if status == http.StatusRequestEntityTooLarge && len(batch) > 1 {
-			limit = max(1, len(batch)/2)
-			batch = batch[:limit]
-			continue
-		}
-		if status != 0 && status != http.StatusTooManyRequests && (status < 500 || status > 599) {
-			e.complete(batch, err)
-			batch = nil
-			backoff = time.Second
-			continue
-		}
-		e.mu.Lock()
-		e.lastErr = err
-		e.mu.Unlock()
-		timer := time.NewTimer(max(backoff, retryAfter))
-	waitRetry:
-		for {
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-ticker.C:
-				flush()
-			case <-timer.C:
-				break waitRetry
-			}
-		}
-		backoff = min(30*time.Second, backoff*2)
 	}
 }
 

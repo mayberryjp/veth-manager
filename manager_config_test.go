@@ -38,6 +38,9 @@ func TestManagerConfigOptInAndValidation(t *testing.T) {
 		{"short worker interval", "interval: 500ms\n", false, false, true},
 		{"quoted dry run", "dry_run: 'true'\n", false, false, true},
 		{"quoted vnstat toggle", "vnstat:\n  enabled: 'true'\n", false, false, true},
+		{"static FDB enabled", "static_fdb:\n  enabled: true\n", false, false, false},
+		{"quoted static FDB toggle", "static_fdb:\n  enabled: 'true'\n", false, false, true},
+		{"unknown static FDB field", "static_fdb:\n  typo: true\n", false, false, true},
 		{"empty executable", "vnstat:\n  executable: ''\n", false, false, true},
 		{"dry run sync", "operation: sando-sync\ndry_run: true\n", false, false, true},
 	} {
@@ -56,6 +59,9 @@ func TestManagerConfigOptInAndValidation(t *testing.T) {
 			if tc.name == "cleanup only" && (got.OrphanCleanup.interval != 2*time.Second || got.OrphanCleanup.minAge != 3*time.Second) {
 				t.Fatalf("configured cleanup timing ignored: %+v", got)
 			}
+			if !tc.invalid && got.StaticFDB.Enabled != (tc.name == "static FDB enabled") {
+				t.Fatalf("unexpected static FDB setting: %+v", got)
+			}
 			if tc.name == "worker settings" && (got.Operation != "once" || !got.DryRun ||
 				got.interval != 2*time.Second || got.MappingFile != "mappings.json" ||
 				got.Renaming.Mode != "alternative" || got.VNStat.Enabled ||
@@ -69,7 +75,7 @@ func TestManagerConfigOptInAndValidation(t *testing.T) {
 func TestManagerMissingConfiguration(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "manager.yaml")
 	c, err := loadManagerConfig(path, false)
-	if err != nil || c.Renaming.Enabled || c.OrphanCleanup.Enabled {
+	if err != nil || c.Renaming.Enabled || c.OrphanCleanup.Enabled || c.StaticFDB.Enabled {
 		t.Fatalf("missing default config enabled mutations: %+v %v", c, err)
 	}
 	if _, err := loadManagerConfig(path, true); err == nil {

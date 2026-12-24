@@ -25,6 +25,9 @@ type managerConfig struct {
 		Enabled bool   `yaml:"enabled"`
 		Mode    string `yaml:"mode"`
 	} `yaml:"renaming"`
+	StaticFDB struct {
+		Enabled bool `yaml:"enabled"`
+	} `yaml:"static_fdb"`
 	VNStat struct {
 		Enabled    bool   `yaml:"enabled"`
 		Executable string `yaml:"executable"`
@@ -92,7 +95,7 @@ func loadManagerConfig(path string, explicit bool) (managerConfig, error) {
 				return c, fmt.Errorf("%s must have type %s", key.Value, tag)
 			}
 			continue
-		case "renaming", "orphan_cleanup", "vnstat", "rule_analysis":
+		case "renaming", "static_fdb", "orphan_cleanup", "vnstat", "rule_analysis":
 			if section.Kind != yaml.MappingNode || section.Tag != "!!map" {
 				return c, fmt.Errorf("%s must be a mapping", key.Value)
 			}
@@ -103,6 +106,7 @@ func loadManagerConfig(path string, explicit bool) (managerConfig, error) {
 			field, value := section.Content[j], section.Content[j+1]
 			allowed := map[string]map[string]string{
 				"renaming":       {"enabled": "!!bool", "mode": "!!str"},
+				"static_fdb":     {"enabled": "!!bool"},
 				"orphan_cleanup": {"enabled": "!!bool", "interval": "!!str", "min_age": "!!str"},
 				"vnstat":         {"enabled": "!!bool", "executable": "!!str"},
 				"rule_analysis":  {"log": "!!str", "since": "!!str", "sort": "!!str"},

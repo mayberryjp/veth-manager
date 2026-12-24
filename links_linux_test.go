@@ -145,6 +145,23 @@ func TestNativeLinksKernelIntegration(t *testing.T) {
 	if original.Master != "br-native" || original.Peer != find(0, "native1").Index {
 		t.Fatalf("incorrect bridge/veth metadata: %+v", original)
 	}
+	fdbEntry := staticFDBEntry{
+		ContainerID: "test", NetworkID: "test", EndpointID: "test",
+		Bridge: "br-native", BridgeIndex: find(0, "br-native").Index,
+		Port: original, MAC: find(0, "native1").Address,
+	}
+	if err := backend.addFDB(ctx, fdbEntry); err != nil {
+		t.Fatalf("add static bridge FDB entry: %v", err)
+	}
+	if presence, err := backend.inspectFDB(ctx, fdbEntry); err != nil || presence != fdbStatic {
+		t.Fatalf("static bridge FDB entry missing: presence=%d err=%v", presence, err)
+	}
+	if err := backend.deleteFDB(ctx, fdbEntry); err != nil {
+		t.Fatalf("delete static bridge FDB entry: %v", err)
+	}
+	if presence, err := backend.inspectFDB(ctx, fdbEntry); err != nil || presence == fdbStatic {
+		t.Fatalf("static bridge FDB entry remained: presence=%d err=%v", presence, err)
+	}
 	wrong := original
 	wrong.Address = "02:00:00:00:00:99"
 	if err := backend.change(ctx, wrong, "name", "wrong0"); err == nil {

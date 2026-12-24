@@ -30,6 +30,7 @@ type mapping struct {
 	NamingWarning string `json:"naming_warning,omitempty"`
 	VNStatStatus  string `json:"vnstat_status,omitempty"`
 	VNStatError   string `json:"vnstat_error,omitempty"`
+	StaticFDB     bool   `json:"static_fdb_requested,omitempty"`
 }
 
 type snapshot struct {
@@ -47,6 +48,8 @@ type reconciler struct {
 	dryRun          bool
 	vnstat          *vnstatClient
 	disableRenaming bool
+	staticFDB       bool
+	fdb             *staticFDBManager
 }
 
 type candidate struct {
@@ -243,6 +246,8 @@ func (r reconciler) run(ctx context.Context) (snapshot, error) {
 			claims[m.RequestedName]++
 		}
 	}
+	var desiredFDB []staticFDBEntry
+	fdbPlans := make(map[string]candidate)
 	for _, plan := range candidates {
 		m := &result.Mappings[plan.record]
 		if !r.disableRenaming && claims[m.RequestedName] != 1 {
@@ -251,12 +256,86 @@ func (r reconciler) run(ctx context.Context) (snapshot, error) {
 		}
 		if err := r.apply(ctx, plan, m); err != nil {
 			fail(plan.record, err)
+			continue
 		}
+		if r.staticFDB && plan.pid == 0 {
+			entry, err := r.staticFDBEntry(ctx, plan, m)
+			if err != nil {
+				problems = append(problems, fmt.Errorf("%s/%s static FDB: %w", m.Container, m.Network, err))
+				continue
+			}
+			m.StaticFDB = true
+			desiredFDB = append(desiredFDB, entry)
+			fdbPlans[entry.key()] = plan
+		}
+	}
+	if r.fdb != nil {
+		validate := func(ctx context.Context, expected staticFDBEntry) error {
+			plan, ok := fdbPlans[expected.key()]
+			if !ok {
+				return fmt.Errorf("static FDB endpoint no longer selected")
+			}
+			actual, err := r.staticFDBEntry(ctx, plan, &result.Mappings[plan.record])
+			if err != nil {
+				return err
+			}
+			if !sameStaticFDBEntry(expected, actual) {
+				return fmt.Errorf("static FDB endpoint changed during reconciliation")
+			}
+			return nil
+		}
+		problems = append(problems, r.fdb.sync(ctx, desiredFDB, len(problems) == 0, r.dryRun, validate))
+	} else if len(desiredFDB) != 0 {
+		problems = append(problems, fmt.Errorf("static FDB manager is unavailable"))
 	}
 	if r.vnstat != nil {
 		problems = append(problems, r.vnstat.sync(ctx, result.Mappings, r.dryRun))
 	}
 	return result, errors.Join(problems...)
+}
+
+func (r reconciler) staticFDBEntry(ctx context.Context, plan candidate, m *mapping) (staticFDBEntry, error) {
+	current, err := r.docker.inspect(ctx, plan.c.ID)
+	if err != nil {
+		return staticFDBEntry{}, err
+	}
+	endpoint, ok := current.NetworkSettings.Networks[m.Network]
+	name, managed, nameErr := desiredName(current, m.Network)
+	if !ok || !managed || nameErr != nil || name != m.RequestedName ||
+		current.ID != plan.c.ID || !current.State.Running ||
+		current.State.Pid != plan.c.State.Pid || current.HostConfig.NetworkMode != plan.c.HostConfig.NetworkMode ||
+		endpoint != plan.ep {
+		return staticFDBEntry{}, fmt.Errorf("container endpoint or management label changed during reconciliation")
+	}
+	inner, err := r.links.namespace(ctx, current.State.Pid)
+	if err != nil {
+		return staticFDBEntry{}, err
+	}
+	host, err := r.links.host(ctx)
+	if err != nil {
+		return staticFDBEntry{}, err
+	}
+	port, err := plan.target(inner, host, m.Bridge)
+	if err != nil {
+		return staticFDBEntry{}, err
+	}
+	if port.Index != m.IfIndex || port.Name != m.Interface {
+		return staticFDBEntry{}, fmt.Errorf("bridge port changed during reconciliation")
+	}
+	bridgeIndex := 0
+	for _, item := range host {
+		if item.Name == m.Bridge && item.Info.Kind == "bridge" {
+			bridgeIndex = item.Index
+		}
+	}
+	entry := staticFDBEntry{
+		ContainerID: current.ID, NetworkID: endpoint.NetworkID, EndpointID: endpoint.EndpointID,
+		Bridge: m.Bridge, BridgeIndex: bridgeIndex, Port: port, MAC: endpoint.MacAddress,
+	}
+	if err := validStaticFDBEntry(entry); err != nil {
+		return staticFDBEntry{}, err
+	}
+	return entry, nil
 }
 
 func (r reconciler) apply(ctx context.Context, plan candidate, m *mapping) error {

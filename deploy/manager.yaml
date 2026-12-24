@@ -8,6 +8,9 @@ renaming:
   enabled: false
   mode: primary-repair
 
+static_fdb:
+  enabled: false
+
 # auto detects the executable; enabled: false prevents all vnStat command calls.
 vnstat:
   enabled: true

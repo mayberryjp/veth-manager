@@ -42,18 +42,18 @@ func testDropHTTP(t *testing.T, handler http.HandlerFunc) *dropHTTPExporter {
 	return e
 }
 
-func waitDropHTTP(t *testing.T, e *dropHTTPExporter, predicate func(int, uint64, error) bool) {
+func waitDropHTTP(t *testing.T, e *dropHTTPExporter, predicate func(int, uint64) bool) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		e.mu.Lock()
-		pending, lost, err := len(e.pending), e.lost, e.lastErr
+		pending, lost := len(e.pending), e.lost
 		e.mu.Unlock()
-		if predicate(pending, lost, err) {
+		if predicate(pending, lost) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("HTTP exporter did not reach expected state: pending=%d lost=%d error=%v", pending, lost, err)
+			t.Fatalf("HTTP exporter did not reach expected state: pending=%d lost=%d", pending, lost)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -130,7 +130,7 @@ func TestDropHTTPDNSCacheAcrossConnections(t *testing.T) {
 				attempts = 3
 			}
 			for i := 0; i < attempts; i++ {
-				if _, _, err := e.send(context.Background(), [][]byte{[]byte(`{}`)}); err != nil {
+				if err := e.send(context.Background(), [][]byte{[]byte(`{}`)}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -269,7 +269,7 @@ func TestDropHTTPJSONAndLocalLog(t *testing.T) {
 	if err := s.logDrops(&observed{iface: Interface{Name: "veth_app"}, meter: m}); !errors.Is(err, readErr) {
 		t.Fatalf("drop reader error hidden: %v", err)
 	}
-	waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool { return pending == 0 && lost == 0 && err == nil })
+	waitDropHTTP(t, e, func(pending int, lost uint64) bool { return pending == 0 && lost == 0 })
 	var body []byte
 	select {
 	case body = <-requests:
@@ -407,8 +407,8 @@ func TestDropHTTPNewPatternsFromOnePollAreBulkUploaded(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool {
-		return pending == 0 && lost == 0 && err == nil
+	waitDropHTTP(t, e, func(pending int, lost uint64) bool {
+		return pending == 0 && lost == 0
 	})
 	ids := make(map[string]bool)
 	for _, count := range []int{500, 1} {
@@ -435,67 +435,56 @@ func TestDropHTTPNewPatternsFromOnePollAreBulkUploaded(t *testing.T) {
 	}
 }
 
-func TestDropHTTPRetriesPreserveBatchAndHonorRetryAfter(t *testing.T) {
-	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+func TestDropHTTPFailedBatchesAreDiscarded(t *testing.T) {
+	for _, status := range []int{http.StatusRequestEntityTooLarge, http.StatusTooManyRequests, http.StatusServiceUnavailable} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
-			var mu sync.Mutex
-			var bodies [][]byte
-			var times []time.Time
+			requests := make(chan []byte, 3)
+			var attempts atomic.Int32
 			e := testDropHTTP(t, func(w http.ResponseWriter, r *http.Request) {
 				body, err := io.ReadAll(r.Body)
 				if err != nil {
 					t.Error(err)
 				}
-				mu.Lock()
-				bodies = append(bodies, body)
-				times = append(times, time.Now())
-				attempt := len(bodies)
-				mu.Unlock()
-				if attempt == 1 {
+				requests <- body
+				if attempts.Add(1) == 1 {
 					w.Header().Set("Retry-After", "2")
 					w.WriteHeader(status)
 					return
 				}
 				w.WriteHeader(http.StatusNoContent)
 			})
-			e.enqueue([][]byte{[]byte(`{"event_id":"stable-id"}`)})
-			waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool { return pending == 1 && err != nil })
-			if err := e.status(); err == nil || !strings.Contains(err.Error(), "HTTP "+strconv.Itoa(status)) {
-				t.Fatalf("temporary HTTP failure not surfaced: %v", err)
+			e.enqueue([][]byte{[]byte(`{"event_id":"first"}`), []byte(`{"event_id":"second"}`)})
+			waitDropHTTP(t, e, func(pending int, lost uint64) bool { return pending == 0 && lost == 2 })
+			if err := e.status(); err == nil || !strings.Contains(err.Error(), "HTTP "+strconv.Itoa(status)) ||
+				!strings.Contains(err.Error(), "discarded_events=2") {
+				t.Fatalf("HTTP failure not surfaced: %v", err)
 			}
-			e.enqueue([][]byte{[]byte(`{"event_id":"arrived-during-retry"}`)})
-			waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool { return pending == 0 && lost == 0 && err == nil })
-			mu.Lock()
-			defer mu.Unlock()
-			if len(bodies) != 3 || !bytes.Equal(bodies[0], bodies[1]) || times[1].Sub(times[0]) < 2*time.Second ||
-				!bytes.Contains(bodies[2], []byte("arrived-during-retry")) {
-				t.Fatalf("retry changed body/IDs or ignored Retry-After: bodies=%q times=%v", bodies, times)
+			e.enqueue([][]byte{[]byte(`{"event_id":"next"}`)})
+			waitDropHTTP(t, e, func(pending int, lost uint64) bool { return pending == 0 && lost == 2 })
+			first, second := <-requests, <-requests
+			if !bytes.Contains(first, []byte(`"first"`)) || !bytes.Contains(first, []byte(`"second"`)) ||
+				!bytes.Contains(second, []byte(`"next"`)) || attempts.Load() != 2 {
+				t.Fatalf("failed batch was retried or blocked later events: first=%s second=%s attempts=%d", first, second, attempts.Load())
 			}
-			if err := e.close(time.Now().Add(time.Second)); err != nil {
-				t.Fatalf("recovered HTTP exporter failed close: %v", err)
+			if err := e.close(time.Now().Add(time.Second)); err == nil || !strings.Contains(err.Error(), "discarded_events=2") {
+				t.Fatalf("shutdown hid failed batch: %v", err)
 			}
 		})
 	}
-	now := time.Now().Truncate(time.Second)
-	if got := dropRetryAfter(now.Add(10*time.Second).UTC().Format(http.TimeFormat), now); got != 10*time.Second {
-		t.Fatalf("HTTP-date Retry-After: %s", got)
-	}
 }
 
-func TestDropHTTPBatchLimitsAnd413Splitting(t *testing.T) {
+func TestDropHTTPBatchLimits(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		count int
 		size  int
-		split bool
 	}{
-		{"event-count", 501, 0, false},
-		{"body-bytes", 3, 800000, false},
-		{"receiver-split", 5, 0, true},
+		{"event-count", 501, 0},
+		{"body-bytes", 3, 800000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
-			accepted, rejected := 0, 0
+			accepted := 0
 			acceptedRequests := 0
 			e := testDropHTTP(t, func(w http.ResponseWriter, r *http.Request) {
 				body, err := io.ReadAll(r.Body)
@@ -514,27 +503,22 @@ func TestDropHTTPBatchLimitsAnd413Splitting(t *testing.T) {
 				}
 				mu.Lock()
 				defer mu.Unlock()
-				if tc.split && len(batch.Events) > 2 {
-					rejected++
-					w.WriteHeader(http.StatusRequestEntityTooLarge)
-				} else {
-					accepted += len(batch.Events)
-					acceptedRequests++
-					w.WriteHeader(http.StatusNoContent)
-				}
+				accepted += len(batch.Events)
+				acceptedRequests++
+				w.WriteHeader(http.StatusNoContent)
 			})
 			events := make([][]byte, tc.count)
 			for i := range events {
 				events[i] = []byte(`{"padding":"` + strings.Repeat("x", tc.size) + `"}`)
 			}
 			e.enqueue(events)
-			waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool { return pending == 0 && lost == 0 && err == nil })
+			waitDropHTTP(t, e, func(pending int, lost uint64) bool { return pending == 0 && lost == 0 })
 			mu.Lock()
 			defer mu.Unlock()
-			if accepted != tc.count || (tc.split && rejected == 0) {
-				t.Fatalf("batch splitting lost events: accepted=%d rejected=%d", accepted, rejected)
+			if accepted != tc.count {
+				t.Fatalf("batching lost events: accepted=%d", accepted)
 			}
-			if !tc.split && acceptedRequests != 2 {
+			if acceptedRequests != 2 {
 				t.Fatalf("expected exactly two requests at API limits, got %d", acceptedRequests)
 			}
 		})
@@ -554,7 +538,7 @@ func TestDropHTTPPermanentErrorsAndRedirects(t *testing.T) {
 				w.WriteHeader(status)
 			})
 			e.enqueue([][]byte{[]byte(`{"event_id":"rejected"}`)})
-			waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool { return pending == 0 && lost == 1 })
+			waitDropHTTP(t, e, func(pending int, lost uint64) bool { return pending == 0 && lost == 1 })
 			err := e.status()
 			if err == nil || !strings.Contains(err.Error(), "discarded_events=1") {
 				t.Fatalf("permanent failure hidden: %v", err)
@@ -616,7 +600,7 @@ func TestDropHTTPOutageAndShutdownDoNotBlockLocalLogging(t *testing.T) {
 	}
 	start := time.Now()
 	err = e.close(time.Now().Add(100 * time.Millisecond))
-	if err == nil || !strings.Contains(err.Error(), "pending_events=4100") {
+	if err == nil || !strings.Contains(err.Error(), "pending_events=4098") || !strings.Contains(err.Error(), "discarded_events=3") {
 		t.Fatalf("shutdown discarded queued events silently: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
@@ -755,8 +739,8 @@ func TestDropHTTPBudgetDuringReceiverOutage(t *testing.T) {
 	if pending != 5 || buffered != 0 || lost != 9996 {
 		t.Fatalf("outage exceeded the budget or silently lost events: pending=%d buffered=%d lost=%d", pending, buffered, lost)
 	}
-	if retry := receive(); !bytes.Equal(first, retry) {
-		t.Fatalf("overflow changed the retry body: first=%s retry=%s", first, retry)
+	if !bytes.Contains(first, []byte(`"first"`)) {
+		t.Fatalf("unexpected first request: %s", first)
 	}
 	var envelope struct {
 		Events []json.RawMessage `json:"events"`
@@ -772,8 +756,8 @@ func TestDropHTTPBudgetDuringReceiverOutage(t *testing.T) {
 			t.Fatalf("overflow did not preserve the oldest queued events: %s", event)
 		}
 	}
-	waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool {
-		return pending == 0 && lost == 9996 && err == nil
+	waitDropHTTP(t, e, func(pending int, lost uint64) bool {
+		return pending == 0 && lost == 9997
 	})
 	e.mu.Lock()
 	queuedBytes := e.queuedBytes
@@ -781,7 +765,7 @@ func TestDropHTTPBudgetDuringReceiverOutage(t *testing.T) {
 	if queuedBytes != 0 {
 		t.Fatalf("recovered receiver did not release capacity: %d bytes", queuedBytes)
 	}
-	if err := e.status(); err == nil || !strings.Contains(err.Error(), "discarded_events=9996") {
+	if err := e.status(); err == nil || !strings.Contains(err.Error(), "discarded_events=9997") {
 		t.Fatalf("recovery hid overflow loss: %v", err)
 	}
 }
@@ -828,8 +812,8 @@ func TestDropHTTPEarlyFlushToHealthyReceiver(t *testing.T) {
 				case <-time.After(time.Second):
 					t.Fatal("buffer was not sent near the memory budget")
 				}
-				waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool {
-					return pending == 0 && lost == 0 && err == nil
+				waitDropHTTP(t, e, func(pending int, lost uint64) bool {
+					return pending == 0 && lost == 0
 				})
 			}
 			e.recordEvents([]encodedDrop{event})
@@ -947,9 +931,9 @@ func TestDropHTTPHourlyOccurrences(t *testing.T) {
 	}
 	e.record("host", iface, drop, start.Add(time.Hour+time.Minute), details)
 	e.flushDueLocked(start.Add(2 * time.Hour))
-	// Keep hour one queued to simulate a failed upload.
-	if retry, _ := e.batch(500); !reflect.DeepEqual(retry, hourOne) {
-		t.Fatal("new hour changed the retry batch or mixed hourly windows")
+	// Keep hour one queued while the next window is flushed.
+	if queued, _ := e.batch(500); !reflect.DeepEqual(queued, hourOne) {
+		t.Fatal("new hour changed the queued batch or mixed hourly windows")
 	}
 	e.complete(hourOne, nil)
 	hourTwo, _ := e.batch(500)
@@ -1041,7 +1025,7 @@ func TestDropHTTPWorkerFlushesHourAndPartialShutdown(t *testing.T) {
 	}
 	e.record("host", Interface{Name: "veth_app"}, drop, start, details)
 	first := receive()
-	waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool { return pending == 0 })
+	waitDropHTTP(t, e, func(pending int, lost uint64) bool { return pending == 0 })
 	e.record("host", Interface{Name: "veth_app"}, drop, start.Add(time.Minute), details)
 	e.mu.Lock()
 	pending, buffered := len(e.pending), len(e.buffered)
@@ -1055,7 +1039,7 @@ func TestDropHTTPWorkerFlushesHourAndPartialShutdown(t *testing.T) {
 	if second.EventID == first.EventID || second.Timestamp != start.Add(time.Minute).UTC().Format(time.RFC3339Nano) {
 		t.Fatal("hourly worker changed occurrence identity or timestamp")
 	}
-	waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool { return pending == 0 })
+	waitDropHTTP(t, e, func(pending int, lost uint64) bool { return pending == 0 })
 	e.record("host", Interface{Name: "veth_app"}, drop, start.Add(2*time.Minute), details)
 	if err := e.close(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
@@ -1077,37 +1061,47 @@ func TestDropHTTPExactBodyLimit(t *testing.T) {
 	}
 }
 
-type dropHTTPNetworkFailure struct {
-	mu       sync.Mutex
-	attempts int
+type dropHTTPLostAcknowledgement struct {
+	transport http.RoundTripper
+	attempts  atomic.Int32
 }
 
-func (c *dropHTTPNetworkFailure) RoundTrip(r *http.Request) (*http.Response, error) {
-	c.mu.Lock()
-	c.attempts++
-	attempt := c.attempts
-	c.mu.Unlock()
-	if attempt == 1 {
+func (c *dropHTTPLostAcknowledgement) RoundTrip(r *http.Request) (*http.Response, error) {
+	response, err := c.transport.RoundTrip(r)
+	if err != nil {
+		return nil, err
+	}
+	if c.attempts.Add(1) == 1 {
+		if err := response.Body.Close(); err != nil {
+			return nil, err
+		}
 		return nil, context.DeadlineExceeded
 	}
-	return &http.Response{StatusCode: http.StatusNoContent, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+	return response, nil
 }
 
-func TestDropHTTPNetworkFailuresAreRetried(t *testing.T) {
-	e := testDropHTTP(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
-	transport := &dropHTTPNetworkFailure{}
-	e.client.Transport = transport
-	e.enqueue([][]byte{[]byte(`{"event_id":"keep-on-failure"}`)})
-	waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool {
-		return pending == 1 && lost == 0 && errors.Is(err, context.DeadlineExceeded)
+func TestDropHTTPLostAcknowledgementIsNotRetried(t *testing.T) {
+	requests := make(chan string, 3)
+	e := testDropHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		requests <- string(body)
+		w.WriteHeader(http.StatusNoContent)
 	})
+	transport := &dropHTTPLostAcknowledgement{transport: e.client.Transport}
+	e.client.Transport = transport
+	e.enqueue([][]byte{[]byte(`{"event_id":"lost-ack"}`)})
+	waitDropHTTP(t, e, func(pending int, lost uint64) bool { return pending == 0 && lost == 1 })
 	if err := e.status(); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("network error hidden: %v", err)
 	}
-	waitDropHTTP(t, e, func(pending int, lost uint64, err error) bool { return pending == 0 && lost == 0 && err == nil })
-	transport.mu.Lock()
-	defer transport.mu.Unlock()
-	if transport.attempts != 2 {
-		t.Fatalf("network error was not retried: attempts=%d", transport.attempts)
+	e.enqueue([][]byte{[]byte(`{"event_id":"next"}`)})
+	waitDropHTTP(t, e, func(pending int, lost uint64) bool { return pending == 0 && lost == 1 })
+	first, second := <-requests, <-requests
+	if !strings.Contains(first, `"lost-ack"`) || !strings.Contains(second, `"next"`) || transport.attempts.Load() != 2 {
+		t.Fatalf("lost acknowledgement caused a retry or blocked later events: first=%s second=%s attempts=%d",
+			first, second, transport.attempts.Load())
 	}
 }

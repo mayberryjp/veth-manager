@@ -254,7 +254,7 @@ func run(log *slog.Logger) (runErr error) {
 			"sampling_rate", monitoringConfig.SamplingRate, "capture_filter", monitoringConfig.CaptureFilter)
 	}
 	log.Info("manager settings", "config", managerPath, "renaming_enabled", settings.Renaming.Enabled,
-		"orphan_cleanup_enabled", settings.OrphanCleanup.Enabled)
+		"static_fdb_enabled", settings.StaticFDB.Enabled, "orphan_cleanup_enabled", settings.OrphanCleanup.Enabled)
 	if settings.Renaming.Enabled && mode == "primary-repair" && !dryRun {
 		log.Warn("controlled primary repair enabled; verified managed host veths may be briefly taken DOWN and restored UP")
 	}
@@ -264,7 +264,8 @@ func run(log *slog.Logger) (runErr error) {
 		"restart_grace_period", dockerSettings.RestartGracePeriod, "maintenance_hold", defaultDockerMaintenance,
 		"start_order", dockerSettings.order, "dry_run", dryRun)
 	links := nativeLinks{}
-	r := reconciler{docker: docker, links: links, mode: mode, dryRun: dryRun, disableRenaming: !settings.Renaming.Enabled}
+	r := reconciler{docker: docker, links: links, mode: mode, dryRun: dryRun, disableRenaming: !settings.Renaming.Enabled,
+		staticFDB: settings.StaticFDB.Enabled, fdb: &staticFDBManager{backend: links, path: defaultFDBState, bootID: staticFDBBootID}}
 	if settings.VNStat.Enabled {
 		program := settings.VNStat.Executable
 		if program == "auto" {
