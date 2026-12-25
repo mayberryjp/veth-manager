@@ -148,8 +148,11 @@ static __noinline int address_matches(const __u8 *address, const __u8 *network,
     return ((value[1] ^ expected[1]) & mask) == 0;
 }
 
-static __noinline int rule_matches(struct firewall_rule *r, struct flow_key *k,
+// A global BPF function is verified independently instead of once per caller state.
+__noinline int rule_matches(struct firewall_rule *r, struct flow_key *k,
                                         __u8 direction) {
+    if (!r || !k)
+        return 0;
     if ((r->direction && r->direction != direction) ||
         (r->family && r->family != k->family) ||
         ((r->flags & 4) && r->protocol != k->protocol))
