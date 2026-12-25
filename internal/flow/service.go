@@ -322,18 +322,15 @@ func (s *Service) Sync(interfaces []Interface) error {
 						continue
 					}
 					if o.firewall != nil {
-						options.firewall.Generation = o.firewall.Generation
-						if s.options.firewall.Config.SandoPoll {
-							if equalFirewall(o.firewall, options.firewall) {
-								o.iface = iface
-								continue
-							}
-							if o.firewall.Generation == ^uint32(0) {
-								errs = append(errs, fmt.Errorf("firewall generation exhausted on %s; restart required", iface.Name))
-								continue
-							}
-							options.firewall.Generation = max(o.firewall.Generation+1, 2)
+						if equalFirewall(o.firewall, options.firewall) {
+							o.iface = iface
+							continue
 						}
+						if o.firewall.Generation == ^uint32(0) {
+							errs = append(errs, fmt.Errorf("firewall generation exhausted on %s; restart required", iface.Name))
+							continue
+						}
+						options.firewall.Generation = max(o.firewall.Generation+1, 2)
 					}
 					if err := updater.UpdateFirewall(options.firewall); err != nil {
 						errs = append(errs, fmt.Errorf("update firewall %s: %w", iface.Name, err))

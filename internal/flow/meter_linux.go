@@ -165,7 +165,11 @@ func (m *kernelMeter) UpdateFirewall(p *firewall.Policy) (updateErr error) {
 	if generation == 0 {
 		generation = max(m.generation, 1)
 	}
-	if err := table.Update(uint32(firewall.MaxRulesPerVeth), firewall.KernelRule{ID: generation}, ebpf.UpdateAny); err != nil {
+	version := firewall.KernelRule{ID: generation}
+	for _, rule := range p.Kernel {
+		version.Flags |= rule.Flags & 64
+	}
+	if err := table.Update(uint32(firewall.MaxRulesPerVeth), version, ebpf.UpdateAny); err != nil {
 		return fmt.Errorf("load firewall generation: %w", err)
 	}
 	if err := m.collection.Maps["rules"].Update(uint32(0), table, ebpf.UpdateAny); err != nil {

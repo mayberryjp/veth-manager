@@ -14,11 +14,11 @@ import (
 
 type Drop struct {
 	Key
-	Time              uint64
-	Rule, Octets      uint32
-	Direction, Reason uint8
-	TCPFlags, Padding uint8
-	Generation        uint32
+	Time                  uint64
+	Rule, Octets          uint32
+	Direction, Reason     uint8
+	TCPFlags, StateReason uint8
+	Generation            uint32
 }
 
 type firewallMeter interface {
@@ -174,6 +174,7 @@ func address(a [16]byte, family uint8) string {
 
 type dropDetails struct {
 	rule, direction, action, reason string
+	stateReason                     string
 	flags                           []string
 }
 
@@ -198,6 +199,11 @@ func describeDrop(policy *firewall.Policy, drop Drop) (dropDetails, error) {
 		return details, fmt.Errorf("invalid firewall drop direction or reason")
 	}
 	details.reason = reasons[drop.Reason]
+	stateReasons := [...]string{"", "no-state", "idle-expired", "policy-revoked", "invalid-transition", "inactive", "retiring", "generation-mismatch"}
+	if drop.StateReason >= uint8(len(stateReasons)) {
+		return details, fmt.Errorf("invalid firewall drop state reason")
+	}
+	details.stateReason = stateReasons[drop.StateReason]
 	if !policy.Config.Enforces(drop.Direction) {
 		details.action = "WOULD_DROP"
 	}
@@ -229,10 +235,14 @@ func writeDropLine(out io.Writer, host string, iface Interface, drop Drop, times
 		}
 		tcpFlags = " TCP_FLAGS=" + flags
 	}
-	_, err := fmt.Fprintf(out, "%s %s veth-manager[%d]: %s IF=%q DIR=%s SRC=%s DST=%s PROTO=%d SPT=%d DPT=%d LEN=%d RULE=%q REASON=%s TIME=%s%s\n",
+	stateReason := ""
+	if details.stateReason != "" {
+		stateReason = " STATE_REASON=" + details.stateReason
+	}
+	_, err := fmt.Fprintf(out, "%s %s veth-manager[%d]: %s IF=%q DIR=%s SRC=%s DST=%s PROTO=%d SPT=%d DPT=%d LEN=%d RULE=%q REASON=%s TIME=%s%s%s\n",
 		timestamp.Local().Format(time.Stamp), host, os.Getpid(), details.action, iface.Name, details.direction,
 		address(drop.Source, drop.Family), address(drop.Destination, drop.Family), drop.Protocol,
-		drop.SourcePort, drop.DestinationPort, drop.Octets, details.rule, details.reason, timestamp.Format(time.RFC3339Nano), tcpFlags)
+		drop.SourcePort, drop.DestinationPort, drop.Octets, details.rule, details.reason, timestamp.Format(time.RFC3339Nano), tcpFlags, stateReason)
 	return err
 }
 

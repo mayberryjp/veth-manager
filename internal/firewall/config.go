@@ -53,6 +53,7 @@ type Rule struct {
 	SourcePort      string `yaml:"source_port,omitempty"`
 	DestinationPort string `yaml:"destination_port,omitempty"`
 	Log             *bool  `yaml:"log,omitempty"`
+	Stateless       bool   `yaml:"stateless,omitempty"`
 	// Sando trusts either endpoint orientation and either endpoint's port.
 	SandoMatch bool `yaml:"sando_match,omitempty"`
 }
@@ -124,7 +125,7 @@ func validateNodes(n *yaml.Node) error {
 				(value.Kind != yaml.ScalarNode || value.Tag != "!!int") {
 				return fmt.Errorf("%s must be an integer", key.Value)
 			}
-			if (key.Value == "enabled" || key.Value == "audit_mode" || key.Value == "permit_all_icmp" || key.Value == "sando_match" || key.Value == "sando_poll" || key.Value == "log") &&
+			if (key.Value == "enabled" || key.Value == "audit_mode" || key.Value == "permit_all_icmp" || key.Value == "sando_match" || key.Value == "sando_poll" || key.Value == "log" || key.Value == "stateless") &&
 				(value.Kind != yaml.ScalarNode || value.Tag != "!!bool") {
 				return fmt.Errorf("%s must be a boolean", key.Value)
 			}
@@ -239,6 +240,9 @@ func LoadPolicy(c Config) (*Policy, error) {
 			return nil, err
 		}
 		for _, r := range file.Rules {
+			if item.sando && r.Stateless {
+				return nil, fmt.Errorf("%s: stateless is only supported on manual allow rules", item.path)
+			}
 			if item.sando != r.SandoMatch || (item.sando && r.Action != "allow") {
 				return nil, fmt.Errorf("%s: only imported Sando allow rules may use sando_match", item.path)
 			}
@@ -409,6 +413,12 @@ func compileRule(r Rule) (KernelRule, error) {
 	case "deny":
 	default:
 		return k, fmt.Errorf("action must be allow or deny")
+	}
+	if r.Stateless {
+		if r.Action != "allow" || r.SandoMatch {
+			return k, fmt.Errorf("stateless is only supported on manual allow rules")
+		}
+		k.Flags |= 64
 	}
 	if r.Log != nil && !*r.Log {
 		k.Flags |= 32

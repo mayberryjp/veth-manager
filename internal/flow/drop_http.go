@@ -46,6 +46,7 @@ type dropEvent struct {
 	RuleID           string       `json:"rule_id"`
 	PolicyGeneration uint32       `json:"policy_generation"`
 	Reason           string       `json:"reason"`
+	StateReason      string       `json:"state_reason,omitempty"`
 }
 
 func encodeDropEvent(host string, iface Interface, drop Drop, timestamp time.Time, details dropDetails) ([]byte, error) {
@@ -60,6 +61,7 @@ func encodeDropEvent(host string, iface Interface, drop Drop, timestamp time.Tim
 		Timestamp: timestamp.UTC().Format(time.RFC3339Nano), Hostname: host, Interface: iface.Name,
 		Action: details.action, Direction: details.direction, PacketBytes: drop.Octets,
 		RuleID: details.rule, PolicyGeneration: drop.Generation, Reason: details.reason,
+		StateReason: details.stateReason,
 	}
 	if drop.Family == 4 || drop.Family == 6 {
 		event.IPVersion, event.Protocol = &drop.Family, &drop.Protocol
@@ -102,17 +104,17 @@ type dropHTTPExporter struct {
 }
 
 type dropPattern struct {
-	iface, action, direction, rule, reason string
-	source, destination                    [16]byte
-	destinationPort                        uint16
-	family, protocol, flags                uint8
-	generation                             uint32
+	iface, action, direction, rule, reason, stateReason string
+	source, destination                                 [16]byte
+	destinationPort                                     uint16
+	family, protocol, flags                             uint8
+	generation                                          uint32
 }
 
 func patternForDrop(iface Interface, drop Drop, details dropDetails) dropPattern {
 	p := dropPattern{
 		iface: iface.Name, action: details.action, direction: details.direction,
-		rule: details.rule, reason: details.reason, generation: drop.Generation,
+		rule: details.rule, reason: details.reason, stateReason: details.stateReason, generation: drop.Generation,
 	}
 	if drop.Family == 4 || drop.Family == 6 {
 		p.family, p.protocol = drop.Family, drop.Protocol

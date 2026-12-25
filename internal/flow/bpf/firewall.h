@@ -36,7 +36,7 @@ struct state_value {
     struct bpf_spin_lock lock;
     __u32 stage;
     __u64 last;
-    __u32 generation, padding;
+    __u32 generation, reason;
 };
 
 // Not LRU: a full table must not evict established connections silently.
@@ -80,7 +80,7 @@ struct drop_event {
     __u64 time;
     __u32 rule;
     __u32 octets;
-    __u8 direction, reason, tcp_flags, padding;
+    __u8 direction, reason, tcp_flags, state_reason;
     __u32 generation;
 };
 
@@ -101,9 +101,9 @@ static __always_inline int deny_verdict(__u8 direction) {
     return audit_mode || !(enforcement_hooks & direction) ? -1 : 2;
 }
 
-static __always_inline int deny(struct flow_key *key, __u8 direction,
+static __always_inline int deny_state(struct flow_key *key, __u8 direction,
                                 __u32 rule, __u8 reason, __u32 octets, __u32 generation,
-                                __u8 tcp_flags) {
+                                __u8 tcp_flags, __u8 state_reason) {
     struct drop_event *event = bpf_ringbuf_reserve(&drops, sizeof(*event), 0);
     if (event) {
         event->key = *key;
@@ -114,7 +114,7 @@ static __always_inline int deny(struct flow_key *key, __u8 direction,
         event->generation = generation;
         event->reason = reason;
         event->tcp_flags = tcp_flags;
-        event->padding = 0;
+        event->state_reason = state_reason;
         bpf_ringbuf_submit(event, 0);
     } else {
         __u32 index = 0;
@@ -123,6 +123,12 @@ static __always_inline int deny(struct flow_key *key, __u8 direction,
             *count += 1;
     }
     return deny_verdict(direction);
+}
+
+static __always_inline int deny(struct flow_key *key, __u8 direction,
+                                __u32 rule, __u8 reason, __u32 octets, __u32 generation,
+                                __u8 tcp_flags) {
+    return deny_state(key, direction, rule, reason, octets, generation, tcp_flags, 0);
 }
 
 static __noinline int address_matches(const __u8 *address, const __u8 *network,
@@ -180,52 +186,123 @@ static __always_inline void state_key(struct flow_key *out, struct flow_key *key
     }
 }
 
-static __noinline int established(struct flow_key *key, __u8 direction,
-                                       __u8 flags, __u64 now, __u32 generation) {
+struct rule_context {
+    struct flow_key key;
+    void *table;
+    __u32 matched;
+    __u8 direction, action, flags;
+};
+
+static long find_rule(__u32 index, void *data) {
+    struct rule_context *context = data;
+    struct firewall_rule *r = bpf_map_lookup_elem(context->table, &index);
+    if (!r || !r->id)
+        return 1;
+    if (rule_matches(r, &context->key, context->direction)) {
+        context->matched = r->id;
+        context->action = r->action;
+        context->flags = r->flags;
+        return 1;
+    }
+    return 0;
+}
+
+static __always_inline int state_permitted(struct rule_context *context) {
+    context->direction = context->key.padding;
+    bpf_loop(256, find_rule, context, 0);
+    // Stateless permission must not grant implicit permission to replies.
+    return context->matched && context->action && !(context->flags & 64);
+}
+
+enum state_reason {
+    STATE_NONE,
+    STATE_MISSING,
+    STATE_EXPIRED,
+    STATE_REVOKED,
+    STATE_TRANSITION,
+    STATE_INACTIVE,
+    STATE_RETIRING,
+    STATE_GENERATION,
+};
+
+struct state_context {
+    __u64 now;
+    __u32 generation;
+    __u8 reason;
+};
+
+static __always_inline int established(struct flow_key *key, __u8 direction,
+                                       __u8 flags, struct state_context *context,
+                                       struct rule_context *authorization) {
     if (key->protocol != 6 && key->protocol != 17)
         return 0;
-    struct flow_key lookup;
-    state_key(&lookup, key, direction, 0);
-    struct state_value *state = bpf_map_lookup_elem(&connections, &lookup);
+    authorization->matched = 0;
+    authorization->action = authorization->flags = 0;
+    state_key(&authorization->key, key, direction, 0);
+    struct state_value *state = bpf_map_lookup_elem(&connections, &authorization->key);
     int reverse = 0;
     if (!state) {
-        state_key(&lookup, key, direction, 1);
-        state = bpf_map_lookup_elem(&connections, &lookup);
+        state_key(&authorization->key, key, direction, 1);
+        state = bpf_map_lookup_elem(&connections, &authorization->key);
         reverse = 1;
     }
-    if (!state)
+    if (!state) {
+        context->reason = STATE_MISSING;
         return 0;
+    }
+    int permitted = 0;
+    if (state->generation != context->generation)
+        permitted = state_permitted(authorization);
     int allow = 0;
     bpf_spin_lock(&state->lock);
     __u64 timeout = key->protocol == 17 || state->stage == 4 ? 30000000000ULL : 300000000000ULL;
-    if (state->generation != generation) {
+    if (state->generation > context->generation) {
         // An old in-flight packet must not invalidate state from a newer table.
-    } else if (!state->stage || state->stage == 5 || now - state->last > timeout) {
-        if (state->stage != 5)
-            state->stage = 0;
-    } else if (key->protocol == 17) {
-        allow = 1;
-    } else if (state->stage >= 3 && (flags & 0x14) && !(flags & 2)) {
-        allow = 1;
-    } else if (reverse && state->stage <= 3 && (flags & 0x17) == 0x12) {
-        // A retransmitted SYN/ACK must not downgrade an established handshake.
-        if (state->stage < 3)
-            state->stage = 2;
-        allow = 1;
-    } else if (!reverse && state->stage == 2 && (flags & 0x16) == 0x10) {
-        state->stage = 3;
-        allow = 1;
-    } else if (!reverse && state->stage == 1 && (flags & 0x17) == 2) {
-        allow = 1;
-    } else if ((flags & 6) == 4) {
-        allow = 1;
+        context->reason = STATE_GENERATION;
+    } else if (state->stage == 5) {
+        context->reason = STATE_RETIRING;
+    } else if (!state->stage) {
+        context->reason = state->reason ? state->reason : STATE_INACTIVE;
+    } else if ((__s64)(context->now - state->last) > (__s64)timeout) {
+        state->stage = 0;
+        state->reason = STATE_EXPIRED;
+        context->reason = STATE_EXPIRED;
+    } else if (state->generation != context->generation && !permitted) {
+        state->stage = 0;
+        state->reason = STATE_REVOKED;
+        state->generation = context->generation;
+        context->reason = STATE_REVOKED;
+    } else {
+        state->generation = context->generation;
+        if (key->protocol == 17) {
+            allow = 1;
+        } else if (state->stage >= 3 && (flags & 0x14) && !(flags & 2)) {
+            allow = 1;
+        } else if (reverse && state->stage <= 3 && (flags & 0x17) == 0x12) {
+            // A retransmitted SYN/ACK must not downgrade an established handshake.
+            if (state->stage < 3)
+                state->stage = 2;
+            allow = 1;
+        } else if (!reverse && state->stage == 2 && (flags & 0x16) == 0x10) {
+            state->stage = 3;
+            allow = 1;
+        } else if (!reverse && state->stage == 1 && (flags & 0x17) == 2) {
+            allow = 1;
+        } else if ((flags & 6) == 4) {
+            allow = 1;
+        }
+        if (!allow)
+            context->reason = STATE_TRANSITION;
     }
     if (allow) {
-        state->last = now;
+        if ((__s64)(context->now - state->last) > 0)
+            state->last = context->now;
         if (flags & 1)
             state->stage = 4;
-        if (flags & 4)
+        if (flags & 4) {
             state->stage = 0;
+            state->reason = STATE_INACTIVE;
+        }
     }
     bpf_spin_unlock(&state->lock);
     return allow;
@@ -252,32 +329,12 @@ static __noinline int remember(struct flow_key *key, __u8 direction,
                 existing->stage = 1;
             existing->last = now;
             existing->generation = generation;
+            existing->reason = 0;
         }
         bpf_spin_unlock(&existing->lock);
         return retiring;
     }
     return result != 0;
-}
-
-struct rule_context {
-    struct flow_key key;
-    void *table;
-    __u32 matched;
-    __u8 direction, action, flags;
-};
-
-static long find_rule(__u32 index, void *data) {
-    struct rule_context *context = data;
-    struct firewall_rule *r = bpf_map_lookup_elem(context->table, &index);
-    if (!r || !r->id)
-        return 1;
-    if (r && rule_matches(r, &context->key, context->direction)) {
-        context->matched = r->id;
-        context->action = r->action;
-        context->flags = r->flags;
-        return 1;
-    }
-    return 0;
 }
 
 static __always_inline int authorize_fragment(struct flow_key *key, struct fragment_key *fragment,
@@ -353,28 +410,44 @@ static __noinline int firewall(struct flow_key *key, __u8 direction,
         if (later)
             return allow ? -1 : deny(key, direction, 0, 3, octets, generation, flags);
     }
-    if (icmp || established(key, direction, flags, now, generation)) {
+    int scanned = version->flags & 64;
+    if (scanned) {
+        bpf_loop(256, find_rule, &context, 0);
+        if (context.matched && context.action && (context.flags & 64)) {
+            if (authorize_fragment(key, fragment, now, generation))
+                return deny(key, direction, context.matched, 4, octets, generation, flags);
+            return -1;
+        }
+    }
+    struct state_context state = {.now = now, .generation = generation};
+    // Reuse the rule context for initiating-tuple validation to bound BPF stack usage.
+    if (icmp || established(key, direction, flags, &state, &context)) {
         if (authorize_fragment(key, fragment, now, generation))
             return deny(key, direction, 0, 4, octets, generation, flags);
         return -1;
     }
+    context.key = *key;
+    context.direction = direction;
+    context.matched = 0;
+    context.action = context.flags = 0;
     bpf_loop(256, find_rule, &context, 0);
     if (context.matched) {
         if (!context.action) {
             if (context.flags & 32)
                 return deny_verdict(direction);
-            return deny(key, direction, context.matched, 1, octets, generation, flags);
+            return deny_state(key, direction, context.matched, 1, octets, generation, flags, state.reason);
         }
         if (remember(key, direction, flags, now, generation))
-            return deny(key, direction, context.matched, 4, octets, generation, flags);
+            return deny_state(key, direction, context.matched, 4, octets, generation, flags, state.reason);
         if (authorize_fragment(key, fragment, now, generation))
             return deny(key, direction, context.matched, 4, octets, generation, flags);
         return -1;
     }
-    return deny(key, direction, 0, 0, octets, generation, flags);
+    return deny_state(key, direction, 0, 0, octets, generation, flags, state.reason);
 }
 
 struct expiry_context {
+    void *table;
     __u64 now;
     __u32 generation;
 };
@@ -384,12 +457,23 @@ static long expire_connection(void *map, const void *key, void *value, void *con
     const struct flow_key *flow = key;
     struct expiry_context *expiry = context;
     int expired = 0;
+    int permitted = 0;
+    if (state->generation != expiry->generation) {
+        struct rule_context authorization = {.key = *flow, .table = expiry->table};
+        permitted = state_permitted(&authorization);
+    }
     bpf_spin_lock(&state->lock);
     __u64 timeout = flow->protocol == 17 || state->stage == 4 ? 30000000000ULL : 300000000000ULL;
-    if (state->generation != expiry->generation || !state->stage || state->stage == 5 || expiry->now - state->last > timeout) {
+    if (state->generation > expiry->generation) {
+        // Cleanup using an older snapshot must not remove newer state.
+    } else if (!state->stage || state->stage == 5 ||
+               (__s64)(expiry->now - state->last) > (__s64)timeout ||
+               (state->generation != expiry->generation && !permitted)) {
         // Claim the entry before deletion; packet handlers cannot refresh it.
         state->stage = 5;
         expired = 1;
+    } else {
+        state->generation = expiry->generation;
     }
     bpf_spin_unlock(&state->lock);
     if (expired)
@@ -422,7 +506,7 @@ int expire_states(struct __sk_buff *skb) {
     struct firewall_rule *version = bpf_map_lookup_elem(table, &metadata);
     if (!version)
         return 0;
-    struct expiry_context expiry = {.now = bpf_ktime_get_ns(), .generation = version->id};
+    struct expiry_context expiry = {.table = table, .now = bpf_ktime_get_ns(), .generation = version->id};
     bpf_for_each_map_elem(&connections, expire_connection, &expiry, 0);
     bpf_for_each_map_elem(&fragments, expire_fragment, &expiry, 0);
     return 0;

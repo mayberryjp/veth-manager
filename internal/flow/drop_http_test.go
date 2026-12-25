@@ -983,6 +983,7 @@ func TestDropHTTPPatternIdentity(t *testing.T) {
 		func(_ *Drop, _ *Interface, d *dropDetails) { d.direction = "egress" },
 		func(_ *Drop, _ *Interface, d *dropDetails) { d.rule = "other" },
 		func(_ *Drop, _ *Interface, d *dropDetails) { d.reason = "default-deny" },
+		func(_ *Drop, _ *Interface, d *dropDetails) { d.stateReason = "idle-expired" },
 	} {
 		drop, iface, details := base, iface, details
 		change(&drop, &iface, &details)

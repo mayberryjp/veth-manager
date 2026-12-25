@@ -2,6 +2,7 @@ package flow
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -265,34 +266,72 @@ func TestDropLogNeverAttributesOldGenerationToNewRule(t *testing.T) {
 	}
 }
 
-func TestPollingAddressRefreshRevokesChangedRulesWithoutResettingUnchangedRules(t *testing.T) {
-	s, _, _, _, _ := testService(t)
-	rules := []firewall.Rule{
-		{ID: "one", Direction: "both", Action: "allow", Source: "10.0.0.0/24", Destination: "*", Protocol: "udp", SandoMatch: true},
-		{ID: "two", Direction: "both", Action: "allow", Source: "10.0.1.1", Destination: "*", Protocol: "udp", SandoMatch: true},
+func TestDropStateDiagnostics(t *testing.T) {
+	p := &firewall.Policy{Generation: 1}
+	for i, reason := range []string{"", "no-state", "idle-expired", "policy-revoked", "invalid-transition", "inactive", "retiring", "generation-mismatch"} {
+		drop := Drop{Key: Key{Family: 4, Protocol: 6}, Generation: 1, Direction: 2, StateReason: uint8(i)}
+		details, err := describeDrop(p, drop)
+		if err != nil || details.reason != "default-deny" || details.stateReason != reason {
+			t.Fatalf("state reason %d: %+v %v", i, details, err)
+		}
+		var out bytes.Buffer
+		if err := writeDrop(&out, "host", Interface{}, p, drop, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if (reason != "" && !strings.Contains(out.String(), " STATE_REASON="+reason)) ||
+			(reason == "" && strings.Contains(out.String(), "STATE_REASON=")) {
+			t.Fatalf("missing or unexpected state diagnostic: %s", out.String())
+		}
+		data, err := encodeDropEvent("host", Interface{}, drop, time.Now(), details)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var event map[string]interface{}
+		if err := json.Unmarshal(data, &event); err != nil {
+			t.Fatal(err)
+		}
+		value, present := event["state_reason"]
+		if (reason != "" && value != reason) || (reason == "" && present) {
+			t.Fatalf("incorrect HTTP state diagnostic: %s", data)
+		}
 	}
-	kernel, err := firewall.Compile(rules)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := describeDrop(p, Drop{Direction: 1, StateReason: 255}); err == nil {
+		t.Fatal("invalid state diagnostic was accepted")
 	}
-	p := &firewall.Policy{Config: firewall.Config{Enabled: true, SandoPoll: true}, Rules: rules, Kernel: kernel, Generation: 1}
-	s.options.firewall = p
-	m := &updatingFirewallMeter{}
-	o := s.interfaces[7]
-	o.meter = m
-	o.iface.IPv4 = "10.0.0.1"
-	o.firewall, err = p.ForEndpoint(o.iface.IPv4, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	iface := o.iface
-	iface.IPv4 = "10.0.0.2"
-	if err := s.Sync([]Interface{iface}); err != nil || len(m.updates) != 0 {
-		t.Fatalf("same effective rules reset state: %v", err)
-	}
-	iface.IPv4 = "10.0.1.1"
-	if err := s.Sync([]Interface{iface}); err != nil || len(m.updates) != 1 || m.updates[0].Generation != 2 {
-		t.Fatalf("changed address rules did not revoke state: %+v %v", m.updates, err)
+}
+
+func TestAddressRefreshRevalidatesChangedRulesWithoutResettingUnchangedRules(t *testing.T) {
+	for _, polling := range []bool{false, true} {
+		t.Run(fmt.Sprintf("polling=%t", polling), func(t *testing.T) {
+			s, _, _, _, _ := testService(t)
+			rules := []firewall.Rule{
+				{ID: "one", Direction: "both", Action: "allow", Source: "10.0.0.0/24", Destination: "*", Protocol: "udp", SandoMatch: true},
+				{ID: "two", Direction: "both", Action: "allow", Source: "10.0.1.1", Destination: "*", Protocol: "udp", SandoMatch: true},
+			}
+			kernel, err := firewall.Compile(rules)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := &firewall.Policy{Config: firewall.Config{Enabled: true, SandoPoll: polling}, Rules: rules, Kernel: kernel, Generation: 1}
+			s.options.firewall = p
+			m := &updatingFirewallMeter{}
+			o := s.interfaces[7]
+			o.meter = m
+			o.iface.IPv4 = "10.0.0.1"
+			o.firewall, err = p.ForEndpoint(o.iface.IPv4, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			iface := o.iface
+			iface.IPv4 = "10.0.0.2"
+			if err := s.Sync([]Interface{iface}); err != nil || len(m.updates) != 0 {
+				t.Fatalf("same effective rules reset state: %v", err)
+			}
+			iface.IPv4 = "10.0.1.1"
+			if err := s.Sync([]Interface{iface}); err != nil || len(m.updates) != 1 || m.updates[0].Generation != 2 {
+				t.Fatalf("changed address rules did not revoke state: %+v %v", m.updates, err)
+			}
+		})
 	}
 }
 

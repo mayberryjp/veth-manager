@@ -1,1 +1,4 @@
 rules: []
+
+# Optional on manual allow rules: stateless: true (default: false).
+# Stateless rules need explicit reply allowances; they do not create reply state.

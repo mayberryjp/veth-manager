@@ -1096,10 +1096,12 @@ The firewall evaluates **every packet**, independent of IPFIX sampling or
 capture filters:
 
 1. ARP for link reachability, then valid ICMP/ICMPv6 if `permit_all_icmp`.
-2. Existing permitted TCP/UDP flow state and its replies.
-3. Manual rules in file order, first match wins.
-4. Imported Sando allow rules in file order.
-5. Default deny.
+2. A first-matching manual `stateless: true` allow, if present (without
+   connection tracking).
+3. Existing permitted TCP/UDP flow state and its replies.
+4. Manual rules in file order, first match wins.
+5. Imported Sando allow rules in file order.
+6. Default deny.
 
 Directions are **host-veth-relative**: `ingress` is container -> network;
 `egress` is network -> container; `both` matches either hook. Directions apply
@@ -1110,6 +1112,11 @@ protocol, IP family and hook direction, not TOS. UDP state is created by an
 allowed datagram. TCP reply state requires an allowed SYN, a reverse SYN/ACK
 and a forward ACK before ordinary reverse data is allowed; explicit policy
 can still allow packets independently of state.
+After an effective policy change, existing connections are revalidated using
+their original initiating tuple and hook direction. Still-permitted connections
+retain their handshake stage and idle timestamp; only connections no longer
+permitted by the first matching rule lose state. Changing their allowance to
+stateless also removes implicit reply permission. Expired state is never revived.
 
 Idle state expires after 5 minutes for TCP and 30 seconds for UDP. TCP FIN
 reduces the idle timeout to 30 seconds; RST invalidates state. Polling reclaims
@@ -1176,6 +1183,42 @@ no global 256-rule limit on the saved policy: the limit is **256 applicable
 rules per veth**, including its manual and imported rules. Manual matching
 preserves packet source/destination orientation.
 
+Manual allow rules may set `stateless: true`; omission or `stateless: false`
+keeps normal connection tracking. The value must be a YAML boolean and cannot
+be enabled on deny rules or imported Sando rules. A first-matching stateless
+allow permits each matching packet without looking up or creating TCP/UDP
+connection state, even when the connection table is full. It does not override
+an earlier matching manual rule. Packet validation and fragment authorization
+remain enforced; fragments can still fail if the fragment table is full.
+Replies require their own explicit allowance, and a reply rule cannot prove
+that matching traffic belongs to a previously permitted request.
+
+For example, these stateless rules allow SSH management traffic and matching
+return traffic (directions are host-veth-relative):
+
+```yaml
+rules:
+  - id: management-ssh-in
+    direction: egress
+    action: allow
+    source: "192.0.2.0/24"
+    destination: "10.30.0.0/24"
+    protocol: tcp
+    destination_port: "22"
+    stateless: true
+  - id: management-ssh-return
+    direction: ingress
+    action: allow
+    source: "10.30.0.0/24"
+    destination: "192.0.2.0/24"
+    protocol: tcp
+    source_port: "22"
+    stateless: true
+```
+
+For management-initiated access with **only stateful replies**, use just the
+first rule without `stateless: true`. Do not add the stateless return rule.
+
 All manual rules remain global and count toward every veth. At attachment,
 `sando_assignment` controls which imported rules are selected:
 
@@ -1195,9 +1238,9 @@ direction, ordering and original rule IDs. Applicable rules count toward
 each selected veth; the limit is never implemented by truncating the policy.
 
 When Docker reports an address change, reconciliation atomically replaces
-that veth's rule table without detaching either hook. TCP/UDP state is retained
-unless Sando polling is enabled and the effective rules change. Each packet
-sees one complete old or new table, not partially updated
+that veth's rule table without detaching either hook. TCP/UDP state is
+revalidated when effective rules change, whether or not Sando polling is enabled.
+Each packet sees one complete old or new table, not partially updated
 rules. A failed or over-capacity
 refresh reports the veth name/count and retains its previous table.
 An over-capacity new veth is not attached and remains unprotected; other
@@ -1277,8 +1320,12 @@ to work; unchanged policies are neither rewritten nor reinstalled.
 The daemon validates the combined manual/imported policy and every attached
 veth's capacity before atomically saving the generated file. It then replaces
 only changed veth tables without detaching hooks or restarting. Existing
-TCP/UDP state is revoked on those veths, including for previously permitted
-connections; veths with unchanged effective rules retain their tables and
+TCP/UDP state on changed veths is revalidated against the new rules on its next
+packet or during polling cleanup. Connections whose original initiating tuple
+and direction remain permitted retain their state without a fresh handshake;
+connections no longer permitted are revoked. Revocation also applies when an
+allowance becomes stateless, which cannot grant implicit reply permission.
+Veths with unchanged effective rules retain their tables and
 state even when another endpoint's rule deletion shifts global rule indices.
 This invalidates firewall permissions, not operating-system sockets or TCP
 sessions directly. Manual rules retain precedence and are never overwritten.
@@ -1288,7 +1335,8 @@ unchanged. A kernel application failure is logged per veth: that veth retains
 its old table, successful veth updates remain active, and subsequent polls
 retry failed applications (including on 304). The saved file can therefore be
 ahead of a failed veth's active policy until retry succeeds. A successful empty
-list removes imported rules and revokes state only on affected veths.
+list removes imported rules and revokes only state no longer permitted by
+the remaining manual rules.
 Policy swaps are atomic **per veth**, not across all veths simultaneously.
 Drop-log overflow, read errors and write failures are reported but do not block
 validated policy replacements or permission removals.
@@ -1406,13 +1454,18 @@ firewall. `rule_id` is the matched rule, `default`, or
 `policy_generation` is the event's numeric generation. `reason` is one of
 `default-deny`, `rule-deny`, `malformed`, `unsupported-or-fragment`,
 `state-table-full` or `policy-unavailable`.
+For TCP/UDP drops with connection-tracking context, optional `state_reason`
+adds `no-state`, `idle-expired`, `policy-revoked`, `invalid-transition`,
+`inactive`, `retiring`, or `generation-mismatch`. Local logs append the same
+value as `STATE_REASON=...`. This supplements, rather than replaces, `reason`;
+a policy revocation can become `no-state` once cleanup deletes its entry.
 
 The first occurrence of a drop pattern is queued immediately. New patterns
 collected in one interface poll are queued together for bulk requests, not
 sent as one request per unique flow. A request may mix different patterns.
-Known patterns
-are kept in a bounded in-memory cache, matching interface, action, direction,
-source/destination IPs, destination port, protocol, TCP flags, rule, reason
+Known patterns are kept in a bounded in-memory cache, matching interface,
+action, direction, source/destination IPs, destination port, protocol,
+TCP flags, rule, reason, state reason
 and policy generation. Source port and packet size do not distinguish patterns.
 Subsequent occurrences are buffered as individual events with their original
 timestamps and unique UUIDs. Every 60 minutes from exporter startup, the

@@ -970,6 +970,285 @@ func TestKernelFirewallReloadRevokesOnlyChangedVethState(t *testing.T) {
 	}
 }
 
+type kernelConnectionValue struct {
+	Lock, Stage         uint32
+	Last                uint64
+	Generation, Padding uint32
+}
+
+func TestKernelFirewallStatelessManagement(t *testing.T) {
+	for _, protocol := range []string{"tcp", "udp"} {
+		t.Run(protocol, func(t *testing.T) {
+			rules := []firewall.Rule{
+				{ID: "management", Direction: "ingress", Action: "allow", Source: "10.0.0.1", Destination: "10.0.0.2", Protocol: protocol, DestinationPort: "443", Stateless: true},
+				{ID: "tracked", Direction: "ingress", Action: "allow", Source: "*", Destination: "*", Protocol: "udp", DestinationPort: "444"},
+			}
+			kernel, err := firewall.Compile(rules)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireKernel(t)
+			m, err := loadConfiguredMeter(meterOptions{samplingRate: 1, stateEntries: 1,
+				firewall: &firewall.Policy{Config: firewall.Config{Enabled: true}, Rules: rules, Kernel: kernel}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			tracked := ipv4Packet(false, 5678)
+			binary.BigEndian.PutUint16(tracked[36:38], 444)
+			verdict(t, m, "meter", tracked, ^uint32(0))
+			forward, reply := ipv4Packet(false, 1234), ipv4Packet(true, 1234)
+			if protocol == "tcp" {
+				forward, reply = transportPacket(false, 6), transportPacket(true, 6)
+				forward[47], reply[47] = 0x18, 0x18
+			}
+			// A full state table and a missing TCP handshake must not block management traffic.
+			verdict(t, m, "meter", forward, ^uint32(0))
+			verdict(t, m, "meter_egress", reply, 2)
+			key := Key{Family: 4, Protocol: forward[23], SourcePort: 1234, DestinationPort: 443, Padding: 1}
+			copy(key.Source[:], forward[26:30])
+			copy(key.Destination[:], forward[30:34])
+			var state kernelConnectionValue
+			if err := m.collection.Maps["connections"].Lookup(key, &state); !errors.Is(err, ebpf.ErrKeyNotExist) {
+				t.Fatalf("stateless rule created connection state: %+v %v", state, err)
+			}
+			rules = append(rules, firewall.Rule{ID: "management-reply", Direction: "egress", Action: "allow",
+				Source: "10.0.0.2", Destination: "10.0.0.1", Protocol: protocol, SourcePort: "443", Stateless: true})
+			kernel, err = firewall.Compile(rules)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.UpdateFirewall(&firewall.Policy{Generation: 2, Kernel: kernel}); err != nil {
+				t.Fatal(err)
+			}
+			verdict(t, m, "meter_egress", reply, ^uint32(0))
+			verdict(t, m, "meter", forward, ^uint32(0))
+			bad := append([]byte(nil), forward...)
+			bad[29] = 3
+			verdict(t, m, "meter", bad, 2)
+			verdict(t, m, "meter", forward[:len(forward)-1], 2)
+			rules = append([]firewall.Rule{{ID: "deny-management", Direction: "ingress", Action: "deny",
+				Source: "*", Destination: "*", Protocol: protocol, DestinationPort: "443"}}, rules...)
+			kernel, err = firewall.Compile(rules)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.UpdateFirewall(&firewall.Policy{Generation: 3, Kernel: kernel}); err != nil {
+				t.Fatal(err)
+			}
+			verdict(t, m, "meter", forward, 2)
+		})
+	}
+}
+
+func TestKernelFirewallStatelessFragments(t *testing.T) {
+	m := firewallTestMeter(t, []firewall.Rule{{ID: "management", Direction: "ingress", Action: "allow",
+		Source: "*", Destination: "*", Protocol: "udp", DestinationPort: "443", Stateless: true}}, false, 1, 0)
+	first, later := fragmentPackets(4, 123)
+	verdict(t, m, "meter", later, 2)
+	verdict(t, m, "meter", first, ^uint32(0))
+	verdict(t, m, "meter", later, ^uint32(0))
+	verdict(t, m, "meter_egress", later, 2)
+}
+
+func TestKernelFirewallReloadRevalidatesIndividualFlows(t *testing.T) {
+	for _, protocol := range []string{"tcp", "udp"} {
+		for _, cleanup := range []bool{false, true} {
+			for _, change := range []string{"unrelated-addition", "remove", "narrow", "earlier-deny", "fallback", "stateless", "direction"} {
+				t.Run(fmt.Sprintf("%s/cleanup=%t/%s", protocol, cleanup, change), func(t *testing.T) {
+					rules := []firewall.Rule{
+						{ID: "keep", Direction: "ingress", Action: "allow", Source: "*", Destination: "*", Protocol: protocol, SourcePort: "1234", DestinationPort: "443"},
+						{ID: "change", Direction: "ingress", Action: "allow", Source: "*", Destination: "*", Protocol: protocol, SourcePort: "5678", DestinationPort: "443"},
+					}
+					m := firewallTestMeter(t, rules, false, 1, 0)
+					keys := make([]Key, 2)
+					saved := make([]kernelConnectionValue, 2)
+					replies := make([][]byte, 2)
+					for i, port := range []uint16{1234, 5678} {
+						forward, reply := ipv4Packet(false, port), ipv4Packet(true, port)
+						if protocol == "tcp" {
+							forward, reply = transportPacket(false, 6), transportPacket(true, 6)
+							binary.BigEndian.PutUint16(forward[34:36], port)
+							binary.BigEndian.PutUint16(reply[36:38], port)
+							forward[47], reply[47] = 2, 0x12
+							verdict(t, m, "meter", forward, ^uint32(0))
+							verdict(t, m, "meter_egress", reply, ^uint32(0))
+							forward[47], reply[47] = 0x10, 0x18
+						}
+						verdict(t, m, "meter", forward, ^uint32(0))
+						verdict(t, m, "meter_egress", reply, ^uint32(0))
+						keys[i] = Key{Family: 4, Protocol: forward[23], SourcePort: port, DestinationPort: 443, Padding: 1}
+						copy(keys[i].Source[:], forward[26:30])
+						copy(keys[i].Destination[:], forward[30:34])
+						if err := m.collection.Maps["connections"].Lookup(keys[i], &saved[i]); err != nil {
+							t.Fatal(err)
+						}
+						replies[i] = reply
+					}
+					keepChanged := change == "unrelated-addition" || change == "fallback"
+					switch change {
+					case "unrelated-addition":
+						rules = append(rules, firewall.Rule{ID: "unrelated", Direction: "both", Action: "allow", Source: "*", Destination: "*", Protocol: protocol, DestinationPort: "444"})
+					case "remove", "fallback":
+						rules = rules[:1]
+						if change == "fallback" {
+							rules = append(rules, firewall.Rule{ID: "replacement", Direction: "ingress", Action: "allow", Source: "*", Destination: "*", Protocol: protocol})
+						}
+					case "narrow":
+						rules[1].DestinationPort = "444"
+					case "earlier-deny":
+						rules = append([]firewall.Rule{{ID: "deny", Direction: "ingress", Action: "deny", Source: "*", Destination: "*", Protocol: protocol, SourcePort: "5678"}}, rules...)
+					case "stateless":
+						rules[1].Stateless = true
+					case "direction":
+						rules[1].Direction = "egress"
+					}
+					kernel, err := firewall.Compile(rules)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := m.UpdateFirewall(&firewall.Policy{Generation: 2, Kernel: kernel}); err != nil {
+						t.Fatal(err)
+					}
+					if cleanup {
+						verdict(t, m, "expire_states", make([]byte, 14), 0)
+						var after kernelConnectionValue
+						if err := m.collection.Maps["connections"].Lookup(keys[0], &after); err != nil ||
+							after.Generation != 2 || after.Stage != saved[0].Stage || after.Last != saved[0].Last {
+							t.Fatalf("cleanup reset permitted connection: %+v %v", after, err)
+						}
+					}
+					verdict(t, m, "meter_egress", replies[0], ^uint32(0))
+					want := uint32(2)
+					if keepChanged {
+						want = ^uint32(0)
+					}
+					verdict(t, m, "meter_egress", replies[1], want)
+					drops, err := m.ReadDrops()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if keepChanged {
+						if len(drops) != 0 {
+							t.Fatalf("permitted connection dropped: %+v", drops)
+						}
+					} else {
+						reason := uint8(3)
+						if cleanup {
+							reason = 1
+						}
+						if len(drops) != 1 || drops[0].Reason != 0 || drops[0].StateReason != reason {
+							t.Fatalf("missing revocation diagnostic: %+v", drops)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestKernelFirewallStateMissDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stage  uint32
+		reason uint8
+	}{
+		{"no-state", 0, 1}, {"expired", 3, 2}, {"handshake", 1, 4},
+		{"inactive", 0, 5}, {"retiring", 5, 6}, {"newer-generation", 3, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := firewallTestMeter(t, []firewall.Rule{{ID: "tcp", Direction: "ingress", Action: "allow",
+				Source: "*", Destination: "*", Protocol: "tcp", DestinationPort: "443"}}, false, 1, 0)
+			key := Key{Family: 4, Protocol: 6, SourcePort: 1234, DestinationPort: 443, Padding: 1}
+			copy(key.Source[:], []byte{10, 0, 0, 1})
+			copy(key.Destination[:], []byte{10, 0, 0, 2})
+			if tc.name != "no-state" {
+				now, err := monotonic()
+				if err != nil {
+					t.Fatal(err)
+				}
+				state := kernelConnectionValue{Stage: tc.stage, Last: now, Generation: 1}
+				if tc.name == "expired" {
+					state.Last -= uint64(301 * time.Second)
+					state.Generation = 0
+				}
+				if tc.name == "newer-generation" {
+					state.Generation = 2
+				}
+				if err := m.collection.Maps["connections"].Update(key, state, ebpf.UpdateAny); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reply := transportPacket(true, 6)
+			reply[47] = 0x18
+			verdict(t, m, "meter_egress", reply, 2)
+			drops, err := m.ReadDrops()
+			if err != nil || len(drops) != 1 || drops[0].StateReason != tc.reason {
+				t.Fatalf("state miss diagnostic: %+v %v", drops, err)
+			}
+		})
+	}
+}
+
+func TestKernelFirewallReloadPreservesIPv6SandoState(t *testing.T) {
+	for _, direction := range []struct {
+		forward, reverse string
+		hook             uint8
+	}{{"meter", "meter_egress", 1}, {"meter_egress", "meter", 2}} {
+		t.Run(direction.forward, func(t *testing.T) {
+			rules := []firewall.Rule{{ID: "sando:keep", Direction: "both", Action: "allow",
+				Source: "2001:db8::1", Destination: "2001:db8::2", Protocol: "udp", DestinationPort: "443", SandoMatch: true}}
+			m := firewallTestMeter(t, rules, false, 1, 0)
+			forward, reply := ipv6Packet(false), ipv6Packet(true)
+			verdict(t, m, direction.forward, forward, ^uint32(0))
+			verdict(t, m, direction.reverse, reply, ^uint32(0))
+			key := Key{Family: 6, Protocol: 17, SourcePort: 1234, DestinationPort: 443, Padding: direction.hook}
+			copy(key.Source[:], forward[22:38])
+			copy(key.Destination[:], forward[38:54])
+			var before kernelConnectionValue
+			if err := m.collection.Maps["connections"].Lookup(key, &before); err != nil {
+				t.Fatal(err)
+			}
+			rules = append([]firewall.Rule{{ID: "sando:unrelated", Direction: "both", Action: "allow",
+				Source: "2001:db8::3", Destination: "*", Protocol: "udp", SandoMatch: true}}, rules...)
+			kernel, err := firewall.Compile(rules)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.UpdateFirewall(&firewall.Policy{Generation: 2, Kernel: kernel}); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				for i := 0; i < 100; i++ {
+					got, _, err := m.collection.Programs[direction.reverse].Test(reply)
+					if err != nil || got != ^uint32(0) {
+						done <- fmt.Errorf("reply during cleanup: verdict=%d error=%v", got, err)
+						return
+					}
+				}
+				done <- nil
+			}()
+			var cleanupErr error
+			for i := 0; i < 25; i++ {
+				if _, _, err := m.collection.Programs["expire_states"].Test(make([]byte, 14)); err != nil {
+					cleanupErr = err
+					break
+				}
+			}
+			packetErr := <-done
+			if cleanupErr != nil || packetErr != nil {
+				t.Fatalf("concurrent revalidation: cleanup=%v packets=%v", cleanupErr, packetErr)
+			}
+			var after kernelConnectionValue
+			if err := m.collection.Maps["connections"].Lookup(key, &after); err != nil ||
+				after.Generation != 2 || after.Stage != before.Stage || after.Last < before.Last {
+				t.Fatalf("valid IPv6 Sando state lost: %+v %v", after, err)
+			}
+		})
+	}
+}
+
 func TestKernelFirewallTCPHandshakeAndExpiry(t *testing.T) {
 	r := firewall.Rule{ID: "tcp", Direction: "ingress", Action: "allow", Source: "10.0.0.0/24", Destination: "*", Protocol: "tcp", DestinationPort: "443"}
 	m := firewallTestMeter(t, []firewall.Rule{r}, true, 1, 0)

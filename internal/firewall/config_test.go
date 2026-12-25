@@ -59,6 +59,52 @@ func TestRuleLoggingOption(t *testing.T) {
 	}
 }
 
+func TestManualStatelessRules(t *testing.T) {
+	c := fixture(t)
+	base := "rules:\n  - id: management\n    direction: egress\n    action: allow\n    source: '192.0.2.0/24'\n    destination: '*'\n    protocol: tcp\n    destination_port: '22'\n"
+	for _, value := range []string{"", "false", "true"} {
+		content := base
+		if value != "" {
+			content += "    stateless: " + value + "\n"
+		}
+		if err := os.WriteFile(c.ManualRules, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		p, err := LoadPolicy(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Rules[0].Stateless != (value == "true") || (p.Kernel[0].Flags&64 != 0) != (value == "true") {
+			t.Fatalf("stateless=%q: %+v", value, p)
+		}
+	}
+	for _, value := range []string{`"true"`, "0", "null", "[]"} {
+		if err := os.WriteFile(c.ManualRules, []byte(base+"    stateless: "+value+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadPolicy(c); err == nil {
+			t.Fatalf("accepted non-boolean stateless: %s", value)
+		}
+	}
+	for _, rule := range []Rule{
+		{ID: "deny", Direction: "both", Action: "deny", Source: "*", Destination: "*", Protocol: "*", Stateless: true},
+		{ID: "sando", Direction: "both", Action: "allow", Source: "*", Destination: "*", Protocol: "*", Stateless: true, SandoMatch: true},
+	} {
+		if _, err := Compile([]Rule{rule}); err == nil || !strings.Contains(err.Error(), "manual allow") {
+			t.Fatalf("accepted invalid stateless rule: %+v %v", rule, err)
+		}
+	}
+	if err := os.WriteFile(c.ManualRules, []byte("rules: []\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(c.SandoRules, []byte(base+"    sando_match: true\n    stateless: true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadPolicy(c); err == nil || !strings.Contains(err.Error(), "manual allow") {
+		t.Fatalf("accepted stateless imported rule: %v", err)
+	}
+}
+
 func TestFirewallDefaultsAndDisabledConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "firewall.yaml")
 	for _, content := range []string{"{}", "enabled: false\n", "enabled: true\nmanual_rules: manual.yaml\nsando_rules: sando.yaml\ndrop_log: drops.log\n"} {
