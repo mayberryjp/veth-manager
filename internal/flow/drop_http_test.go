@@ -885,7 +885,30 @@ func TestDropHTTPBudgetDoesNotLearnRejectedPatterns(t *testing.T) {
 	}
 }
 
-func TestDropHTTPHourlyOccurrences(t *testing.T) {
+func TestDropHTTPReportIntervals(t *testing.T) {
+	start := time.Now()
+	seen := make(map[time.Duration]bool)
+	for i := 0; i < 100; i++ {
+		interval := nextDropHTTPFlush(start).Sub(start)
+		if interval < time.Hour/2 || interval > time.Hour {
+			t.Fatalf("report interval outside 30-60 minutes: %v", interval)
+		}
+		seen[interval] = true
+	}
+	if len(seen) < 2 {
+		t.Fatal("report interval did not vary")
+	}
+
+	e := testDropHTTPQueue()
+	e.nextFlush = start
+	late := start.Add(3 * time.Hour)
+	e.flushDueLocked(late)
+	if interval := e.nextFlush.Sub(late); interval < time.Hour/2 || interval > time.Hour {
+		t.Fatalf("late flush did not schedule a fresh interval: %v", interval)
+	}
+}
+
+func TestDropHTTPReportOccurrences(t *testing.T) {
 	start := time.Now()
 	e := testDropHTTPQueue()
 	e.nextFlush = start.Add(time.Hour)
@@ -930,7 +953,7 @@ func TestDropHTTPHourlyOccurrences(t *testing.T) {
 		ids[event.EventID] = true
 	}
 	e.record("host", iface, drop, start.Add(time.Hour+time.Minute), details)
-	e.flushDueLocked(start.Add(2 * time.Hour))
+	e.flushDueLocked(e.nextFlush)
 	// Keep hour one queued while the next window is flushed.
 	if queued, _ := e.batch(500); !reflect.DeepEqual(queued, hourOne) {
 		t.Fatal("new hour changed the queued batch or mixed hourly windows")
@@ -941,7 +964,7 @@ func TestDropHTTPHourlyOccurrences(t *testing.T) {
 		t.Fatalf("second hour included historical counts: %d events", len(hourTwo))
 	}
 	e.complete(hourTwo, nil)
-	e.flushDueLocked(start.Add(3 * time.Hour))
+	e.flushDueLocked(e.nextFlush)
 	if len(e.pending) != 0 {
 		t.Fatal("empty hour replayed previous occurrences")
 	}
@@ -1030,7 +1053,7 @@ func TestDropHTTPWorkerFlushesHourAndPartialShutdown(t *testing.T) {
 	e.record("host", Interface{Name: "veth_app"}, drop, start.Add(time.Minute), details)
 	e.mu.Lock()
 	pending, buffered := len(e.pending), len(e.buffered)
-	e.nextFlush = time.Now().Add(-time.Nanosecond)
+	e.nextFlush = time.Now().Add(100 * time.Millisecond)
 	e.mu.Unlock()
 	if pending != 0 || buffered != 1 {
 		t.Fatal("known occurrence was not buffered")

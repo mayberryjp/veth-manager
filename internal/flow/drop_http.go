@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
@@ -23,7 +24,13 @@ const (
 	dropHTTPBodyLimit  = 2 << 20
 	dropHTTPPrefix     = `{"schema_version":1,"events":[`
 	dropHTTPSuffix     = `]}`
+	dropHTTPInterval   = time.Hour
 )
+
+func nextDropHTTPFlush(now time.Time) time.Time {
+	half := dropHTTPInterval / 2
+	return now.Add(half + time.Duration(mathrand.Int64N(int64(dropHTTPInterval-half)+1)))
+}
 
 type dropEndpoint struct {
 	IP   *string `json:"ip"`
@@ -220,7 +227,7 @@ func newDropHTTPExporter(c firewall.Config) (*dropHTTPExporter, error) {
 	dns := &dropHTTPDNSCache{lookup: net.DefaultResolver.LookupIPAddr, now: time.Now}
 	e := &dropHTTPExporter{
 		url: c.DropHTTPURL, token: token, wake: make(chan struct{}, 1), done: make(chan struct{}),
-		known: make(map[dropPattern]struct{}), nextFlush: time.Now().Add(time.Hour),
+		known: make(map[dropPattern]struct{}), nextFlush: nextDropHTTPFlush(time.Now()),
 		maxBytes: c.DropHTTPMaxBytes, maxEvents: c.DropHTTPMaxEvents, maxPatterns: c.DropHTTPMaxPatterns,
 		client: &http.Client{
 			Timeout: 5 * time.Second,
@@ -304,7 +311,7 @@ func (e *dropHTTPExporter) flushDueLocked(now time.Time) {
 		return
 	}
 	e.flushBufferedLocked()
-	e.nextFlush = e.nextFlush.Add((now.Sub(e.nextFlush)/time.Hour + 1) * time.Hour)
+	e.nextFlush = nextDropHTTPFlush(now)
 }
 
 type encodedDrop struct {
@@ -434,8 +441,6 @@ func (e *dropHTTPExporter) send(ctx context.Context, batch [][]byte) error {
 
 func (e *dropHTTPExporter) run(ctx context.Context) {
 	defer close(e.done)
-	ticker := time.NewTicker(time.Hour)
-	defer ticker.Stop()
 	flush := func() {
 		e.mu.Lock()
 		e.flushDueLocked(time.Now())
@@ -451,14 +456,19 @@ func (e *dropHTTPExporter) run(ctx context.Context) {
 			if stopping {
 				return
 			}
+			e.mu.Lock()
+			delay := time.Until(e.nextFlush)
+			e.mu.Unlock()
+			timer := time.NewTimer(max(0, delay))
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
 			case <-e.wake:
-				continue
-			case <-ticker.C:
-				continue
+			case <-timer.C:
 			}
+			timer.Stop()
+			continue
 		}
 		err := e.send(ctx, batch)
 		e.complete(batch, err)

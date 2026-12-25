@@ -1468,13 +1468,14 @@ action, direction, source/destination IPs, destination port, protocol,
 TCP flags, rule, reason, state reason
 and policy generation. Source port and packet size do not distinguish patterns.
 Subsequent occurrences are buffered as individual events with their original
-timestamps and unique UUIDs. Every 60 minutes from exporter startup, the
-current buffer is moved to the delivery queue and cleared; known patterns
-remain. Each hourly upload contains only that window's occurrences, never
+timestamps and unique UUIDs. Starting at exporter startup, each report is
+scheduled randomly 30-60 minutes after the previous report (or startup).
+The current buffer is moved to the delivery queue and cleared; known patterns
+remain. Each scheduled upload contains only that window's occurrences, never
 cumulative historical counts. Separate windows are not combined in a request.
 Failed deliveries are discarded rather than requeued.
 At 80% of either queue budget below, buffered occurrences are sent early to
-the HTTP receiver instead of waiting for the hour. A window may therefore
+the HTTP receiver instead of waiting for the scheduled report. A window may therefore
 arrive in multiple batches, still without mixing separate windows.
 
 The firewall YAML accepts these positive integer limits (shown with defaults):
